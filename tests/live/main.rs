@@ -20,8 +20,8 @@
 
 use std::{cell::RefCell, path::Path, sync::OnceLock};
 
+use barents::{live::Recording, venues::LiveVenueArgs};
 use clap::{Args, Command, FromArgMatches};
-use helix_trader::{live::Recording, venues::LiveVenueArgs};
 use nautilus_common::actor::indicators::ActorIndicator;
 use nautilus_model::data::{Bar, QuoteTick, TradeTick};
 

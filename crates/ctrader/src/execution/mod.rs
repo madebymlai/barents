@@ -1926,7 +1926,7 @@ mod tests {
         replace_exec_event_sender(tx);
         let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             ClientId::from(CLIENT),
             Venue::new(VENUE),
             OmsType::Hedging,
@@ -3380,7 +3380,7 @@ mod tests {
         replace_exec_event_sender(tx);
         let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             ClientId::from(CLIENT),
             Venue::new(VENUE),
             OmsType::Hedging,
@@ -3711,7 +3711,7 @@ mod tests {
                 self.client
                     .submit_order(SubmitOrder::from_order(
                         order,
-                        TraderId::from("HELIX-001"),
+                        TraderId::from("BARENTS-001"),
                         Some(ClientId::from(CLIENT)),
                         position,
                         UUID4::new(),
@@ -3731,7 +3731,7 @@ mod tests {
                 );
                 self.client
                     .submit_order_list(SubmitOrderList::new(
-                        TraderId::from("HELIX-001"),
+                        TraderId::from("BARENTS-001"),
                         Some(ClientId::from(CLIENT)),
                         StrategyId::from(STRATEGY),
                         list,
@@ -3754,7 +3754,7 @@ mod tests {
                     .unwrap();
                 self.client
                     .modify_order(ModifyOrder::new(
-                        TraderId::from("HELIX-001"),
+                        TraderId::from("BARENTS-001"),
                         Some(ClientId::from(CLIENT)),
                         order.strategy_id(),
                         order.instrument_id(),
@@ -3779,7 +3779,7 @@ mod tests {
                     .unwrap();
                 self.client
                     .cancel_order(CancelOrder::new(
-                        TraderId::from("HELIX-001"),
+                        TraderId::from("BARENTS-001"),
                         Some(ClientId::from(CLIENT)),
                         order.strategy_id(),
                         order.instrument_id(),
@@ -4293,7 +4293,7 @@ mod tests {
             assert!(node.client.retain_unresolved_submissions());
             node.client
                 .query_order(QueryOrder::new(
-                    TraderId::from("HELIX-001"),
+                    TraderId::from("BARENTS-001"),
                     Some(ClientId::from(CLIENT)),
                     StrategyId::from(STRATEGY),
                     InstrumentId::from(XAUUSD),
@@ -5106,7 +5106,7 @@ mod tests {
 
             node.client
                 .cancel_all_orders(CancelAllOrders::new(
-                    TraderId::from("HELIX-001"),
+                    TraderId::from("BARENTS-001"),
                     Some(ClientId::from(CLIENT)),
                     StrategyId::from(STRATEGY),
                     InstrumentId::from(XAUUSD),
@@ -5162,7 +5162,7 @@ mod tests {
 
             node.client
                 .query_order(QueryOrder::new(
-                    TraderId::from("HELIX-001"),
+                    TraderId::from("BARENTS-001"),
                     Some(ClientId::from(CLIENT)),
                     StrategyId::from(STRATEGY),
                     InstrumentId::from(XAUUSD),
@@ -5230,7 +5230,7 @@ mod tests {
             fn query(&self, id: &str) {
                 self.client
                     .query_order(QueryOrder::new(
-                        TraderId::from("HELIX-001"),
+                        TraderId::from("BARENTS-001"),
                         Some(ClientId::from(CLIENT)),
                         StrategyId::from(STRATEGY),
                         InstrumentId::from(XAUUSD),

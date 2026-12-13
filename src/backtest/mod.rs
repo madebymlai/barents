@@ -65,7 +65,7 @@ pub struct Backtest {
     ///
     /// The run replays each row when it is known (`lse::LseRow`: a date's row is known at its end).
     /// The history source of the series' type fills the series, or the catalog does when it is
-    /// written from outside helix (`venues::serves_custom`). Custom series bring no instrument.
+    /// written from outside barents (`venues::serves_custom`). Custom series bring no instrument.
     /// Nautilus decodes custom data by its type's name, which is registered as the process starts
     /// (`venues::register_custom_data`).
     pub custom: Vec<CustomSeries>,

@@ -48,7 +48,7 @@ pub const CME_ESZ6_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_esz6_l1_json_documented.txt");
 
 /// A Level 2 session of GCZ6 in the `json` encoding, built from LSE's WebSocket documentation
-/// ("What you receive", "The record"), as helix's key holds no Level 2.
+/// ("What you receive", "The record"), as barents' key holds no Level 2.
 ///
 /// It has three changes of the book after the opening. The levels after each change are those of
 /// `GCZ26_BOOK`'s rows.
@@ -56,7 +56,7 @@ pub const CME_GCZ6_L2_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_gcz6_l2_json_documented.txt");
 
 /// A Level 3 session of GCZ6 in the `json` encoding, built from LSE's WebSocket documentation, as
-/// helix's key holds no Level 3.
+/// barents' key holds no Level 3.
 ///
 /// It has an opening with no book, then five order events. The orders are those of
 /// `GCZ26_ORDERS`. In each exchange message, the last one is flagged 128.
@@ -79,7 +79,7 @@ pub const ESZ26: &str = "ESZ26.XCME";
 /// NVDA's sessions of Nasdaq TotalView at Levels 1, 2 and 3 in the `json` encoding.
 ///
 /// They are built from LSE's WebSocket documentation, which says the Nasdaq stream "sends the same
-/// messages for stocks" as the CME stream. They are built because no helix key holds a Nasdaq plan
+/// messages for stocks" as the CME stream. They are built because no barents key holds a Nasdaq plan
 /// (`test_data/README.md`). Each matches the GCZ6 or ESZ6 session of its level, with prices at a
 /// cent and the rows of `NVDA_BOOK` and `NVDA_ORDERS`.
 pub const NASDAQ_NVDA_L1_DOCUMENTED: &str =

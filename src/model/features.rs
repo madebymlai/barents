@@ -21,7 +21,7 @@
 //! orders its responses across series and holds the live updates until it ends.
 //!
 //! Temporary: `strategy::warmup`'s `hold` and `merge` do this, until Nautilus holds them
-//! (helix-trader#16) and orders a warmup's history across data types (helix-trader#46). Then the
+//! (barents#16) and orders a warmup's history across data types (barents#46). Then the
 //! set is registered for quotes, trades and bars again.
 //!
 //! Nautilus routes depth and deltas to the actor's handlers alone. It routes custom data to
@@ -499,7 +499,7 @@ pub struct FeatureSet {
 /// An indicator is never handed in built:
 ///
 /// ```
-/// # use helix_trader::{model::features::FeatureSet, strategy::{Declared, EmaArgs, IndicatorsConfig, Series}};
+/// # use barents::{model::features::FeatureSet, strategy::{Declared, EmaArgs, IndicatorsConfig, Series}};
 /// # use nautilus_model::identifiers::InstrumentId;
 /// const MID: Declared<EmaArgs> = Declared::new("mid");
 /// let indicators: IndicatorsConfig =
@@ -514,7 +514,7 @@ pub struct FeatureSet {
 /// ```
 ///
 /// ```compile_fail
-/// # use helix_trader::{model::features::FeatureSet, strategy::Series};
+/// # use barents::{model::features::FeatureSet, strategy::Series};
 /// # use nautilus_indicators::average::ema::ExponentialMovingAverage;
 /// # use nautilus_model::identifiers::InstrumentId;
 /// let features = FeatureSet::builder()
@@ -783,8 +783,8 @@ impl FeatureSet {
     /// Registers the set on `actor`, from its `on_start`.
     ///
     /// A set registered again on a restart gets each update once, because the actor's indicators
-    /// are not registered with. Temporary until Nautilus holds and orders them: helix-trader#16 and
-    /// helix-trader#46.
+    /// are not registered with. Temporary until Nautilus holds and orders them: barents#16 and
+    /// barents#46.
     pub fn register<A: DataActor + DataActorNative>(self: &Rc<Self>, actor: &mut A) {
         let now = actor.clock().utc_now();
         self.register_at(actor, now);
@@ -2238,7 +2238,7 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
             .unwrap();
         probe
     }

@@ -13,7 +13,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use helix_trader::{
+use barents::{
     rolls::ContinuousBars,
     strategy::{
         conversions::{Conversions, Rates},

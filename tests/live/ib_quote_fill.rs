@@ -19,11 +19,11 @@
 
 use std::collections::BTreeMap;
 
-use clap::{Args, FromArgMatches};
-use helix_trader::{
+use barents::{
     strategy::requirements::{DataRequirements, TickSeries},
     venues::{HistoryVenueArgs, fill_history},
 };
+use clap::{Args, FromArgMatches};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
 use nautilus_model::{

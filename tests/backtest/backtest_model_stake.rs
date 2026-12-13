@@ -13,7 +13,7 @@
 
 use std::{path::Path, thread};
 
-use helix_trader::{
+use barents::{
     model::{
         config::ModelConfig,
         targets::{DEFAULT_ATR, Side, Target, TargetConfig, TargetRow},

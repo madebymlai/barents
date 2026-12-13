@@ -173,8 +173,8 @@ impl EmaCrossConfig {
 pub struct EmaCross {
     core: StrategyCore,
     config: EmaCrossConfig,
-    /// The warmup feeds it bars. It is not registered with Nautilus (Temporary, helix-trader#16
-    /// and helix-trader#46).
+    /// The warmup feeds it bars. It is not registered with Nautilus (Temporary, barents#16
+    /// and barents#46).
     signal: Rc<Signal>,
     warmup: Rc<Warmup>,
     subscriptions: Subscriptions,
@@ -338,7 +338,7 @@ impl DataActor for EmaCross {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        // Temporary: live bars through the warmup, helix-trader#16 and helix-trader#46
+        // Temporary: live bars through the warmup, barents#16 and barents#46
         self.warmup.on_bar(bar)?;
         if self.warmup.is_warming() || !self.signal.initialized()? {
             return Ok(());
@@ -671,7 +671,7 @@ mod tests {
         strategy
             .core
             .register(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 clock.clone(),
                 cache.clone(),
                 portfolio,

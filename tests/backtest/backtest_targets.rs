@@ -20,7 +20,7 @@
 
 use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, thread};
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     model::{
         dataset::DatasetVenue,

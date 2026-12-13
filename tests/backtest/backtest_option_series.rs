@@ -26,7 +26,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         config::ModelConfig,
         decide::DecisionRule,
@@ -388,7 +388,7 @@ fn run(
             deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
-    let backtest = helix_trader::backtest::Backtest {
+    let backtest = barents::backtest::Backtest {
         options: requirements.options,
         ..dataset::backtest(catalog.path(), start(), end())
     };

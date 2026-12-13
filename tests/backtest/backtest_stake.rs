@@ -7,7 +7,7 @@
 
 use std::{path::Path, process::Command};
 
-use helix_trader::strategy::{
+use barents::strategy::{
     ema::EmaCross,
     orders::{EntryRisk, entry_risk},
     risk::Stake,
@@ -141,7 +141,7 @@ fn crossover_command(
     let config = dir.path().join("ema.toml");
     std::fs::write(&config, trades::ema_toml(more)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

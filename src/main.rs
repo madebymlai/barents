@@ -13,8 +13,7 @@ use std::{
 };
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use helix_trader::{
+use barents::{
     backtest::{self, Backtest, Commission, Latency},
     catalog,
     live::{Live, Recording},
@@ -32,6 +31,7 @@ use helix_trader::{
     },
     venues::{self, HistoryVenueArgs, LiveVenueArgs},
 };
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::{
     bridge::init_tracing, init_logging, logger::LoggerConfig, writer::FileWriterConfig,
@@ -221,9 +221,9 @@ struct LiveArgs {
     /// The node's trader, whose cache in Redis each run loads. Live processes running at once
     /// each need their own, and on one venue account their own tag, the part after the last
     /// hyphen. Nautilus puts only the tag in client order, order list and
-    /// position ids, so `HELIX-001` and `OTHER-001` collide. Parsed by the checked `FromStr`,
+    /// position ids, so `BARENTS-001` and `OTHER-001` collide. Parsed by the checked `FromStr`,
     /// since clap would otherwise pick `TraderId: From<&str>`, which panics.
-    #[arg(long, default_value = "HELIX-001", value_parser = TraderId::from_str)]
+    #[arg(long, default_value = "BARENTS-001", value_parser = TraderId::from_str)]
     trader_id: TraderId,
     /// The catalog directory. The warmup is read from it first, and a cTrader broker's history is
     /// written back to it. A strategy trading on a model requires it to exist and to hold the
@@ -418,7 +418,7 @@ fn backtest_strategy<S: Runnable>(
         let walk = blueprint.walk_forward(catalog, models)?;
         if let Some(at) = walk.untrained(start, end)? {
             let train = format!(
-                "helix-trader train {} --config {} --catalog {} --models {}",
+                "barents train {} --config {} --catalog {} --models {}",
                 strategy_name(args.run.strategy),
                 args.run.config.display(),
                 catalog.display(),
@@ -771,14 +771,14 @@ fn strategy_name(strategy: StrategyName) -> String {
 #[cfg(test)]
 mod tests {
 
-    use helix_trader::model::train::{Failure, Outcome};
+    use barents::model::train::{Failure, Outcome};
     use jiff::SignedDuration;
     use rstest::rstest;
 
     use super::*;
 
     fn parse_command(subcommand: &str, args: &[&str]) -> Result<Command, clap::Error> {
-        let argv = ["helix-trader", subcommand]
+        let argv = ["barents", subcommand]
             .into_iter()
             .chain(args.iter().copied());
         Cli::try_parse_from(argv).map(|cli| cli.command)
@@ -915,10 +915,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::by_default(&[], "HELIX-001", "staging", "catalog")]
-    #[case::as_another_trader(&["--trader-id", "HELIX-002"], "HELIX-002", "staging", "catalog")]
-    #[case::staging_elsewhere(&["--staging", "/data/staging"], "HELIX-001", "/data/staging", "catalog")]
-    #[case::on_another_catalog(&["--catalog", "/data/catalog"], "HELIX-001", "staging", "/data/catalog")]
+    #[case::by_default(&[], "BARENTS-001", "staging", "catalog")]
+    #[case::as_another_trader(&["--trader-id", "BARENTS-002"], "BARENTS-002", "staging", "catalog")]
+    #[case::staging_elsewhere(&["--staging", "/data/staging"], "BARENTS-001", "/data/staging", "catalog")]
+    #[case::on_another_catalog(&["--catalog", "/data/catalog"], "BARENTS-001", "staging", "/data/catalog")]
     fn parses_live_with_its_strategy_config_and_catalog(
         #[case] given: &[&str],
         #[case] trader_id: &str,

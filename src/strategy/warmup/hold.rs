@@ -28,8 +28,8 @@
 //! - Releases it in time order after the response.
 //! - Deduplicates it against the response.
 //!
-//! Tracking: helix-trader issue #16 (<https://github.com/madebymlai/helix-trader/issues/16>),
-//! upstream `nautilus_trader#5675`. Until the merge goes too (`merge`, helix-trader#46), the
+//! Tracking: barents issue #16 (<https://github.com/madebymlai/barents/issues/16>),
+//! upstream `nautilus_trader#5675`. Until the merge goes too (`merge`, barents#46), the
 //! features stay fed through the warmup.
 //!
 //! The history drops a live tick it holds, whether the tick was held or not. It judges each tick

@@ -5,8 +5,8 @@ A Rust comment block or Markdown paragraph that marks code as a workaround
 (`Temporary`, "is temporary", "workaround", "hack", "until/once ... is
 fixed", "stands in for Nautilus", "goes once Nautilus ...", "this module
 goes") cites an issue: `nautilus_trader#N` for a gap in Nautilus,
-`helix-trader#N` (or "helix-trader issue #N", or either issue's URL) for one
-not tracked upstream yet. Helix's own code (`src/`) building
+`barents#N` (or "barents issue #N", or either issue's URL) for one
+not tracked upstream yet. Barents' own code (`src/`) building
 nautilus_network's HTTP or WebSocket client reaches a venue past its
 adapter, a workaround too: a citation within the five lines above the call.
 
@@ -51,8 +51,8 @@ MARKER = re.compile(
     re.IGNORECASE,
 )
 CITATION = re.compile(
-    r"\b(?P<repo>nautilus_trader|helix-trader)(?: issue)? ?#(?P<number>\d+)\b"
-    r"|github\.com/[\w.-]+/(?P<url_repo>nautilus_trader|helix-trader)/(?:issues|pull)/(?P<url_number>\d+)"
+    r"\b(?P<repo>nautilus_trader|barents)(?: issue)? ?#(?P<number>\d+)\b"
+    r"|github\.com/[\w.-]+/(?P<url_repo>nautilus_trader|barents)/(?:issues|pull)/(?P<url_number>\d+)"
 )
 DIRECT_CLIENT = re.compile(
     r"\b(?:HttpClient::(?:builder|new)|WebSocketClient::connect|SocketClient::connect)\s*\("
@@ -150,7 +150,7 @@ def tracked_files() -> list[str]:
 
 
 def own_repository() -> str:
-    """This repository's owner/name on GitHub, which helix-trader# cites."""
+    """This repository's owner/name on GitHub, which barents# cites."""
     viewed = subprocess.run(
         ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
         capture_output=True,
@@ -162,7 +162,7 @@ def own_repository() -> str:
 
 def issue_states(issues: set[tuple[str, int]]) -> dict[tuple[str, int], str]:
     """Each issue's state on GitHub, `open` or `closed`."""
-    repositories = {"nautilus_trader": "nautechsystems/nautilus_trader", "helix-trader": own_repository()}
+    repositories = {"nautilus_trader": "nautechsystems/nautilus_trader", "barents": own_repository()}
     states = {}
     for repo, number in sorted(issues):
         answered = subprocess.run(
@@ -186,7 +186,7 @@ def main(argv: list[str]) -> int:
 
     failures = [
         f"{w.path}:{w.line}: {w.what} cites no issue: cite the nautilus_trader#N "
-        "or helix-trader#N issue that retires it"
+        "or barents#N issue that retires it"
         for w in found
         if not w.issues
     ]

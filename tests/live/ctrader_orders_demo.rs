@@ -25,11 +25,11 @@ use std::{
     time::Duration,
 };
 
-use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory};
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{requirements::DataRequirements, warmup::Warmup},
 };
+use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory};
 use jiff::SignedDuration;
 use nautilus_common::{
     actor::DataActor,
@@ -61,7 +61,7 @@ use crate::{
     demo_broker::{DemoBroker, GOLD_OUNCES, opted_in},
 };
 
-const TRADER: &str = "HELIXTEST-102";
+const TRADER: &str = "BARENTSTEST-102";
 
 /// Holds each order event as `(client order id, what)`, and the fills.
 #[derive(Debug, Default)]

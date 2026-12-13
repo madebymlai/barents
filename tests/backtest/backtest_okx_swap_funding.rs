@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use helix_trader::backtest::{Backtest, Commission};
+use barents::backtest::{Backtest, Commission};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_core::UnixNanos;

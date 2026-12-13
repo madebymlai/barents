@@ -14,12 +14,12 @@
 //! series, because a live tick's `ts_init` is when its client received it.
 //!
 //! Temporary until Nautilus hands a warmup's history in time order across data types:
-//! helix-trader#46 (<https://github.com/madebymlai/helix-trader/issues/46>), which holds the
+//! barents#46 (<https://github.com/madebymlai/barents/issues/46>), which holds the
 //! evidence and the upstream fix. Each Nautilus request runs its own window pipeline
 //! (`dispatch_next_time_range_pipeline_request` in `crates/data/src/engine/time_range.rs`), and its
 //! responses reach the actor as they arrive. `RequestJoin` orders the legs of one data type alone.
 //! Once this merge goes, the warmup requests each window's series as one join. The merge is
-//! separate from the hold, which goes with helix-trader#16.
+//! separate from the hold, which goes with barents#16.
 //!
 //! The merge hands a tick on once no pending series can bring an older one. The watermark is the
 //! earliest, across the pending series, of the latest `ts_init` each has brought. A series that has
@@ -57,7 +57,7 @@
 //! merge logs a series of which it holds more than a window, naming the series it waits on.
 //!
 //! The warmup reaches the merge through `Merge` alone, at five points, each marked `Temporary`
-//! with helix-trader#46: `Merge::start`, `Merge::history`, `Merge::response`, `Merge::end` and
+//! with barents#46: `Merge::start`, `Merge::history`, `Merge::response`, `Merge::end` and
 //! `Merge::is_cut`. `Queues` knows nothing of Nautilus. `Merge` reads built bars from the cache.
 
 use std::{

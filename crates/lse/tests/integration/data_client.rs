@@ -3389,7 +3389,7 @@ async fn an_xnas_stock_s_orders_are_its_book_deltas_asked_by_its_ticker_with_the
     );
 }
 
-/// LSE's refusal of Nasdaq TotalView to the keys helix holds (the free key and the CME Group Lite+
+/// LSE's refusal of Nasdaq TotalView to the keys barents holds (the free key and the CME Group Lite+
 /// key), captured alike.
 #[tokio::test]
 async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_is_the_request_s_failure_naming_nasdaq_lite() {

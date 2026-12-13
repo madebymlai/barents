@@ -930,7 +930,7 @@ mod tests {
         probe
             .core
             .register(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 clock.clone(),
                 cache.clone(),
                 portfolio,

@@ -87,7 +87,7 @@ fn run(subcommand: &str, files: &Files, catalog: &Path, args: &[String]) -> (boo
         status,
         stdout,
         stderr,
-    } = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    } = Command::new(env!("CARGO_BIN_EXE_barents"))
         .args([subcommand, "model_ema", "--config"])
         .arg(&files.config)
         .arg("--catalog")

@@ -18,7 +18,7 @@ The demo account uses IC Markets' Raw Spread commission: `30 USD` per million no
 
 ## Conversions
 
-For a EUR account trading USD-quoted instruments, add `EURUSD.ICMARKETS` to `[trade].conversions`. Because cTrader serves quotes only, Helix loads and subscribes to pair quotes automatically (`venues::rate_series`). Nautilus requires a cached FX rate for margin validation and sizing; trades are skipped until the first quote arrives ([Live FX conversions](../../live/README.md#fx-conversions)).
+For a EUR account trading USD-quoted instruments, add `EURUSD.ICMARKETS` to `[trade].conversions`. Because cTrader serves quotes only, Barents loads and subscribes to pair quotes automatically (`venues::rate_series`). Nautilus requires a cached FX rate for margin validation and sizing; trades are skipped until the first quote arrives ([Live FX conversions](../../live/README.md#fx-conversions)).
 
 ## Tests
 

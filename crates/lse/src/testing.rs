@@ -249,7 +249,7 @@ pub const PAIRS_NASDAQ_BRK: &str = include_str!("../test_data/pairs_nasdaq_brk.j
 pub const PLAN_REQUIRED_NASDAQ: &str =
     include_str!("../test_data/refusal_plan_required_nasdaq.json");
 
-/// NVDA's trades, quotes, book and orders, built and not captured, as no helix key holds a Nasdaq
+/// NVDA's trades, quotes, book and orders, built and not captured, as no barents key holds a Nasdaq
 /// plan (`test_data/README.md`).
 ///
 /// They hold four trades, two of them alike, four quotes, and a book and orders shaped as

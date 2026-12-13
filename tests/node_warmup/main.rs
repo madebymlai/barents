@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     model::{
         dataset::DatasetVenue,
@@ -761,7 +761,7 @@ fn run(
     let failure = Rc::new(RefCell::new(None));
     let exits = Rc::new(RefCell::new(None));
     let live_bars = Rc::new(RefCell::new(vec![]));
-    let _turn = helix_trader::live::node::turn();
+    let _turn = barents::live::node::turn();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1843,7 +1843,7 @@ fn an_lsedge_definition_the_cache_lacks_comes_from_the_catalog_before_lse_stream
         .build();
     let streamed = Rc::new(RefCell::new(None));
     let failure = Rc::new(RefCell::new(None));
-    let _turn = helix_trader::live::node::turn();
+    let _turn = barents::live::node::turn();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2031,7 +2031,7 @@ fn xcme_data_comes_from_lse_s_cme_stream_routed_xcme_beside_another_client() {
         .build();
     let other = FakeVenue::new(Answer::Envelope);
     let seen = Rc::new(RefCell::new(GlbxSeen::default()));
-    let _turn = helix_trader::live::node::turn();
+    let _turn = barents::live::node::turn();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2148,7 +2148,7 @@ mod common;
 
 /// A model strategy's first decision on a live node, as the handle's warmup ends.
 mod model_handle {
-    use helix_trader::{
+    use barents::{
         model::{
             blueprint::ModelBlueprint,
             config::{
@@ -2348,7 +2348,7 @@ mod model_handle {
         };
         let failure = Rc::new(RefCell::new(None));
         let decisions = Rc::new(RefCell::new(vec![]));
-        let _turn = helix_trader::live::node::turn();
+        let _turn = barents::live::node::turn();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

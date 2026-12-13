@@ -8,7 +8,7 @@
 
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, sync::Arc};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     strategy::{Part, StandardConfig},
 };
@@ -47,7 +47,7 @@ impl Part for Reader {
         }
     }
 
-    fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<helix_trader::strategy::Series>> {
+    fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<barents::strategy::Series>> {
         Ok(config.data.series.clone())
     }
 }

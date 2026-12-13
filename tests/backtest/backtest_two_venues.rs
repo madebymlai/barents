@@ -7,7 +7,7 @@
 
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
-use helix_trader::backtest::report;
+use barents::backtest::report;
 use nautilus_common::actor::DataActor;
 use nautilus_core::UnixNanos;
 use nautilus_model::{

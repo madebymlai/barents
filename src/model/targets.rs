@@ -38,7 +38,7 @@
 //! A decision reads only bars closed through its grid time, including a coincident close. A
 //! backtest replays a source bar stamped at its close before the timer that closes the cadence bar
 //! at that instant. Temporary: no bar is registered with Nautilus, until Nautilus holds and orders
-//! updates (helix-trader#16 and helix-trader#46).
+//! updates (barents#16 and barents#46).
 //!
 //! A feature formed over the bracket (`model::features::OverBracket`) reads its width
 //! (`BracketWidth`) on the ATR that the setter runs on (`TargetSetter::sharing`). The handle reads
@@ -2760,7 +2760,7 @@ mod tests {
         .unwrap();
         let rows = SettledRows::default();
         let denied = OrderDenied::new(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             StrategyId::from("S-001"),
             InstrumentId::from(GOLD),
             ClientOrderId::from("D7-L-E"),
@@ -2964,7 +2964,7 @@ mod tests {
             )));
             probe
                 .core
-                .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+                .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
                 .unwrap();
             probe
         }

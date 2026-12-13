@@ -12,7 +12,7 @@
 
 use std::{path::Path, process::Command};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
         handle::{Mode, SettledRows},
@@ -82,7 +82,7 @@ fn backtest_command(catalog: &Path, balance: &str) -> std::process::Output {
         ),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

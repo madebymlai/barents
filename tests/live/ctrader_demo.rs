@@ -19,12 +19,12 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use clap::{Args, Command, FromArgMatches};
-use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory, CTraderSession};
-use helix_trader::{
+use barents::{
     strategy::requirements::{DataRequirements, TickSeries},
     venues::{HistoryVenueArgs, fill_history},
 };
+use clap::{Args, Command, FromArgMatches};
+use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory, CTraderSession};
 use jiff::Timestamp;
 use nautilus_common::{
     cache::Cache, clock::VirtualClock, factories::ExecutionClientFactory,
@@ -223,7 +223,7 @@ async fn the_execution_client_reads_the_hedged_demo_account_and_reconciles_it() 
     let factory = CTraderExecutionClientFactory::new(&config);
     let mut client = factory
         .create(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             factory.name(),
             &config,
             cache.clone().into(),

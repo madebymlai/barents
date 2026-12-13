@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use helix_trader::{
+use barents::{
     catalog::fill_catalog,
     model::{
         config::ModelConfig,

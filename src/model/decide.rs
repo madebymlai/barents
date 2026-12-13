@@ -369,7 +369,12 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .register(
+                TraderId::from("BARENTS-001"),
+                clock.clone(),
+                cache,
+                portfolio,
+            )
             .unwrap();
         (probe, clock)
     }

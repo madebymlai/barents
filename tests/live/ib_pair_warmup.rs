@@ -20,7 +20,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{ema::EmaCrossConfig, subscriptions::Subscriptions, warmup::Warmup},
     venues::ib::IbAccount,
@@ -42,7 +42,7 @@ use rust_decimal::Decimal;
 
 use crate::common;
 
-const TRADER: &str = "HELIXTEST-050";
+const TRADER: &str = "BARENTSTEST-050";
 
 fn converting_ema_cross() -> EmaCrossConfig {
     EmaCrossConfig::load(

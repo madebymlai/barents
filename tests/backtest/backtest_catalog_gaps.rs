@@ -9,7 +9,7 @@
 //! 11:59:59.999999999 and the next opens a minute later, so the catalog's intervals miss the sliver
 //! between them. Noise is stored from 06:00 to 15:00.
 
-use helix_trader::backtest::Backtest;
+use barents::backtest::Backtest;
 use jiff::{SignedDuration, civil::Date};
 use nautilus_core::UnixNanos;
 use nautilus_model::data::{BarType, NautilusDataType, QuoteTick};

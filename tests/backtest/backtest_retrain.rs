@@ -13,7 +13,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use helix_trader::model::{
+use barents::model::{
     config::{Margins, ModelConfig, SideMargin},
     dataset,
     features::FeatureSet,

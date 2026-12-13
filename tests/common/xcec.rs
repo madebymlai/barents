@@ -12,7 +12,7 @@
 
 use std::{path::Path, rc::Rc, sync::Arc};
 
-use helix_trader::{
+use barents::{
     model::features::{FeatureSet, LastValueArgs, ReadCustom},
     strategy::{Declared, Series, requirements::CustomSeries},
 };

@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use helix_trader::{
+use barents::{
     model::{
         config::ModelConfig,
         decide::DecisionRule,
@@ -138,7 +138,7 @@ fn rows_of(
             deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
-    let backtest = helix_trader::backtest::Backtest {
+    let backtest = barents::backtest::Backtest {
         ticks: requirements.ticks,
         ..dataset::backtest(catalog.path(), tuesday("23:00:00"), wednesday("01:00:00"))
     };

@@ -1,6 +1,6 @@
 # Example strategies
 
-The strategies in this folder are minimal reference implementations of Helix's strategy API, each exercising one mechanism with pinned tests. See the [strategy guide](../README.md) for the API contract, and place custom strategies in `src/strategy/<name>/` (see [Authoring](../README.md#authoring)).
+The strategies in this folder are minimal reference implementations of Barents' strategy API, each exercising one mechanism with pinned tests. See the [strategy guide](../README.md) for the API contract, and place custom strategies in `src/strategy/<name>/` (see [Authoring](../README.md#authoring)).
 
 ## Disclaimer
 

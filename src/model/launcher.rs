@@ -581,7 +581,7 @@ mod tests {
 
     #[rstest]
     fn a_child_that_cannot_start_fails() {
-        let launcher = Launcher::process(PathBuf::from("/nonexistent/helix-trader"), vec![]);
+        let launcher = Launcher::process(PathBuf::from("/nonexistent/barents"), vec![]);
 
         let Retrained::Failed(why) = launcher.launch(at("2026-10-22T00:00:00Z")).wait() else {
             panic!("published");
@@ -724,7 +724,7 @@ mod tests {
             .advance_time(UnixNanos::from(at(now)), true);
         Component::register(
             &mut actor,
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             clock.clone(),
             Rc::new(RefCell::new(Cache::default())),
         )

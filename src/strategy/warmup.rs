@@ -115,12 +115,12 @@
 //!   goes straight through.
 //!
 //! Temporary, as the hold is, until Nautilus holds an actor's live data while its request is
-//! pending: helix-trader#16, `nautilus_trader#5675`.
+//! pending: barents#16, `nautilus_trader#5675`.
 //!
 //! Each series' history comes in the windows of its own request. The venues answer them in their
 //! own order, not in time order across series. The warmup therefore merges its history across
 //! series (`merge`, which says the rule): Temporary until Nautilus hands a warmup's history in time
-//! order across data types, helix-trader#46. The merge works as follows:
+//! order across data types, barents#46. The merge works as follows:
 //! - It queues the history of each series a fed indicator reads. The other series go on as they
 //!   come.
 //! - It hands the history to the hold in `ts_init` order, as a replay does.
@@ -130,7 +130,7 @@
 //!   merge trusts no such history.
 //! - It keeps a request's bars past its completion while other series are pending.
 //!
-//! The merge is separate from the hold, which goes with helix-trader#16 while the merge stays until
+//! The merge is separate from the hold, which goes with barents#16 while the merge stays until
 //! its own issue closes. A replay merges nothing, as Nautilus replays in time order already.
 //!
 //! The warmup requests each custom series of the requirements (`DataRequirements::custom_slices`)
@@ -141,7 +141,7 @@
 //! - If the type has no row, or a row with no history source: asks `CATALOG`, which no node
 //!   registers, with no params. Nautilus answers from the catalog alone
 //!   (`dispatch_date_range_request`, `crates/data/src/engine/streaming.rs`). The series belongs to
-//!   the catalog and is written into it from outside helix (`venues::serves_custom`), and a client
+//!   the catalog and is written into it from outside barents (`venues::serves_custom`), and a client
 //!   would fail the request.
 //!
 //! A live warmup leaves its custom data in Nautilus' cache, as a replay does. The data engine puts
@@ -215,7 +215,7 @@ const WINDOW: SignedDuration = SignedDuration::from_hours(23);
 /// The data client a warmup names when it requests a custom series that no source's history serves
 /// (`venues::serves_custom`).
 ///
-/// The series is written into the catalog from outside helix. Nautilus' data engine answers a
+/// The series is written into the catalog from outside barents. Nautilus' data engine answers a
 /// request naming no registered client from its catalogs alone. It plans no client leg for what
 /// they lack (`dispatch_date_range_request` in `data/src/engine/streaming.rs`:
 /// `if !has_client { missing_intervals.clear(); }`). A live node registers its catalog
@@ -226,7 +226,7 @@ const CATALOG: &str = "CATALOG";
 ///
 /// Nautilus routes them to no indicator (`ActorIndicator` reads quotes, trades and bars alone).
 /// Temporary until Nautilus routes book depth and deltas to registered indicators:
-/// helix-trader#47.
+/// barents#47.
 pub trait BookIndicator {
     /// Reads `depth`, a snapshot, oldest first.
     fn handle_depth(&self, depth: &OrderBookDepth);
@@ -273,7 +273,7 @@ pub struct Warmup {
     /// Hands the history of a live start's series to the hold, in time order across the series.
     ///
     /// Temporary until Nautilus hands a warmup's history in time order across data types:
-    /// helix-trader#46.
+    /// barents#46.
     merge: Merge,
     hold: Hold,
     end: Cell<UnixNanos>,
@@ -334,7 +334,7 @@ impl Warmup {
             fed_custom: Vec::new(),
             merge: Merge::new(merge::HELD),
 
-            // Temporary: the hold of live data, helix-trader#16
+            // Temporary: the hold of live data, barents#16
             hold: Hold::default(),
             end: Cell::new(UnixNanos::default()),
             group: Cell::new(UUID4::new()),
@@ -353,7 +353,7 @@ impl Warmup {
     pub fn feeding(mut self, bar_types: &[BarType], indicator: SharedActorIndicator) -> Self {
         self.fed_bars.extend(bar_types);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_bars(indicator);
         self
     }
@@ -380,7 +380,7 @@ impl Warmup {
     pub fn feeding_books(mut self, ticks: &[TickSeries], books: Rc<dyn BookIndicator>) -> Self {
         self.fed_ticks.extend_from_slice(ticks);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_books(books);
         self
     }
@@ -399,7 +399,7 @@ impl Warmup {
     ) -> Self {
         self.fed_custom.extend_from_slice(series);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_custom(custom);
         self
     }
@@ -413,7 +413,7 @@ impl Warmup {
     pub fn feeding_ticks(mut self, ticks: &[TickSeries], indicator: SharedActorIndicator) -> Self {
         self.fed_ticks.extend_from_slice(ticks);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding(indicator);
         self
     }
@@ -484,7 +484,7 @@ impl Warmup {
                 self.group.set(UUID4::new());
                 self.warming.set(true);
 
-                // Temporary: the hold of live data, helix-trader#16
+                // Temporary: the hold of live data, barents#16
                 self.hold.hold();
 
                 let mut ticks = self.ticks.clone();
@@ -509,7 +509,7 @@ impl Warmup {
                 )?;
 
                 // Temporary: the merge of the history across series, until Nautilus hands it in
-                // time order, helix-trader#46. The merge ranks ties by the strategy's own series,
+                // time order, barents#46. The merge ranks ties by the strategy's own series,
                 // as a replay reads them (`Backtest::series`), not by the harness's bars.
                 let own = DataRequirements {
                     bar_types: self.bar_types.clone(),
@@ -566,7 +566,7 @@ impl Warmup {
             self.warming.set(false);
         }
 
-        // Temporary: the merge reads the bars the request built and its end, helix-trader#46
+        // Temporary: the merge reads the bars the request built and its end, barents#46
         self.merge
             .response(actor, response, self.end.get(), &self.hold)?;
         let cut = if ends { self.end()? } else { false };
@@ -582,10 +582,10 @@ impl Warmup {
     /// Hands on the history held, then the live ticks. Returns whether the merge was cut, which
     /// means the warmup ended incomplete.
     fn end(&self) -> anyhow::Result<bool> {
-        // Temporary: the merge's end, helix-trader#46
+        // Temporary: the merge's end, barents#46
         let cut = self.merge.end(&self.hold)?;
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.release()?;
         Ok(cut)
     }
@@ -602,7 +602,7 @@ impl Warmup {
     /// - The merge goes past its bound, naming the series.
     /// - The series is out of time order, naming the series.
     fn history(&self, ticks: impl IntoIterator<Item = Tick>) -> anyhow::Result<()> {
-        // Temporary: the merge of the history across series, helix-trader#46
+        // Temporary: the merge of the history across series, barents#46
         self.merge.history(ticks, &self.hold)
     }
 
@@ -638,7 +638,7 @@ impl Warmup {
     #[must_use]
     pub fn is_warming(&self) -> bool {
         match self.start {
-            // Temporary: the merge cut ends the warmup incomplete, helix-trader#46
+            // Temporary: the merge cut ends the warmup incomplete, barents#46
             Start::Request => self.warming.get() && !self.merge.is_cut(),
             Start::Replay { until: Some(until) } => self
                 .clock
@@ -684,13 +684,13 @@ impl Warmup {
     /// It treats the snapshot as `on_quote` treats a quote, for the book indicators (see `hold`). A
     /// book indicator reads depth without failing.
     pub fn on_book_depth(&self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Depth(Box::new(depth.clone())))
     }
 
     /// Takes `deltas`, a live batch, from the actor's `on_book_deltas`, as `on_book_depth` does it.
     pub fn on_book_deltas(&self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Deltas(deltas.clone()))
     }
 
@@ -743,7 +743,7 @@ impl Warmup {
     /// It treats the point as `on_quote` treats a quote, for the custom indicators (see `hold`). A
     /// custom indicator reads custom data without failing.
     pub fn on_data(&self, data: &CustomData) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Custom(data.clone()))
     }
 
@@ -776,7 +776,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_bar(&self, bar: &Bar) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Bar(*bar))
     }
 
@@ -789,7 +789,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Quote(*quote))
     }
 
@@ -799,7 +799,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Trade(*trade))
     }
 
@@ -1375,7 +1375,7 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
             .unwrap();
         (probe, sent)
     }
@@ -2335,7 +2335,12 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .register(
+                TraderId::from("BARENTS-001"),
+                clock.clone(),
+                cache,
+                portfolio,
+            )
             .unwrap();
         let before_start = warmup.is_warming();
 
@@ -3708,7 +3713,7 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
             .unwrap();
         (probe, sent)
     }

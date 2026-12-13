@@ -1,19 +1,19 @@
 ---
 name: Enhancement request
-about: New functionality or behavior that helix does not have today
+about: New functionality or behavior that barents does not have today
 labels:
   - enhancement
 ---
 
 # Enhancement Request
 
-<!-- Title: a capitalized, imperative subject naming what helix gains, e.g. "Read OKX's leverage
+<!-- Title: a capitalized, imperative subject naming what barents gains, e.g. "Read OKX's leverage
      through the adapter", 60 characters at most, without Conventional Commits prefixes (`feat:`).
      Label one priority, P1 to P4, weighed against every venue, instrument, order type and setting
      a config passing validation can select; which strategies or configs use it today is no
      argument. -->
 
-Helix builds on Nautilus and takes from Nautilus everything Nautilus provides. If Nautilus lacks
+Barents builds on Nautilus and takes from Nautilus everything Nautilus provides. If Nautilus lacks
 what this needs and the only path is a workaround, open an upstream tracking issue instead.
 
 - [ ] I've searched existing issues to avoid duplicates.
@@ -27,11 +27,11 @@ what this needs and the only path is a workaround, open an upstream tracking iss
 
 ## Proposed solution
 
-<!-- What helix should do, and what it changes for a run. -->
+<!-- What barents should do, and what it changes for a run. -->
 
 ## Nautilus
 
-<!-- What Nautilus provides for this at the pinned rev, by source path, and how helix uses it through
+<!-- What Nautilus provides for this at the pinned rev, by source path, and how barents uses it through
      the plain Nautilus API.
      For Nautilus issues and PRs, use redirect.github.com links to avoid upstream backlinks:
      [Upstream issue 5546](https://redirect.github.com/nautechsystems/nautilus_trader/issues/5546).

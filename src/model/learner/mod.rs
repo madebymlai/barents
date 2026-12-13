@@ -11,7 +11,7 @@
 //!   says so, stopped by a budget. It needs a memory limit, fits far slower than LightGBM and
 //!   saves models many times larger.
 //! - `ridge`: a line on the standardized features under an L2 penalty, on squared error or Huber's
-//!   loss, helix's own with no library.
+//!   loss, barents' own with no library.
 //! - `baseline`: the training mean, the benchmark every score is read against.
 //! - `fake`: the row's first feature, to steer predictions in tests. It is behind the
 //!   `test-support` feature.

@@ -13,12 +13,12 @@
 //! custom data command by its client id alone. No venue's row answers for custom data.
 //!
 //! A type with no row, or no history source, belongs to the catalog. Its data is written into the
-//! catalog from outside helix, and nothing streams it:
+//! catalog from outside barents, and nothing streams it:
 //! - Fill-catalog skips it.
 //! - A live warmup asks the catalog alone.
 //! - A live start refuses it.
 //!
-//! Helix registers every custom data type it compiles with Nautilus once, as the process starts
+//! Barents registers every custom data type it compiles with Nautilus once, as the process starts
 //! (`register_custom_data`).
 //!
 //! The cTrader brokers are one kind (`CTraderBroker`). Each broker's module names its venue and
@@ -507,7 +507,7 @@ pub(crate) fn custom_data_client(series: &CustomSeries) -> Option<ClientId> {
     CustomRow::of(series).live_data.map(LiveDataSource::client)
 }
 
-/// Registers every custom data type helix compiles with Nautilus, before any config loads
+/// Registers every custom data type barents compiles with Nautilus, before any config loads
 /// (`main`).
 ///
 /// Nautilus decodes and encodes custom data by the registered schema of its type
@@ -1025,7 +1025,7 @@ pub async fn fill_history(
     node.run(catalog_dir, || Rc::new(RefCell::new(LiveClock::default())))
         .await?;
 
-    // Temporary until Nautilus sends IB's answers as completed envelopes (helix-trader#4): IB
+    // Temporary until Nautilus sends IB's answers as completed envelopes (barents#4): IB
     // then fills through the node
     if !ib_ids.is_empty() {
         let ib = IbHistory::connect(
@@ -1213,7 +1213,7 @@ pub(crate) async fn option_slices(
 /// client alone (`lse::live_clients`). It is set up for a custom series with no venue, as the
 /// subscription names the client (`custom_data_client`).
 ///
-/// Every venue the run reads has a data route, so helix makes no data client the default.
+/// Every venue the run reads has a data route, so barents makes no data client the default.
 /// Nautilus makes the first data client on no venue the default, in no set order, and would
 /// refuse IB's if it became the default after LSE's (see `live::node::Clients`). IB's execution
 /// client takes the default route of orders, which is every order but OKX's and the cTrader
@@ -1451,7 +1451,7 @@ mod tests {
         } = clients.exec.unwrap();
         let exec = exec_factory
             .create(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 exec_factory.name(),
                 exec_config.as_ref(),
                 cache.into(),
@@ -1544,7 +1544,7 @@ mod tests {
         } = clients.exec.unwrap();
         let client = factory
             .create(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 factory.name(),
                 config.as_ref(),
                 Rc::new(RefCell::new(Cache::default())).into(),
@@ -2753,7 +2753,7 @@ mod tests {
         )));
         subscriber
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
             .unwrap();
         Subscriptions::new(
             vec![bars],
@@ -3092,7 +3092,7 @@ mod tests {
     fn live_node(clients: Vec<Clients>) -> anyhow::Result<LiveNode> {
         let config = LiveNodeConfig {
             environment: Environment::Live,
-            trader_id: TraderId::from("HELIX-001"),
+            trader_id: TraderId::from("BARENTS-001"),
             ..Default::default()
         };
         crate::live::node::add_clients(LiveNodeBuilder::from_config(config)?, clients)?.build()

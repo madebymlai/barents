@@ -621,7 +621,7 @@ mod tests {
     ///
     /// The definitions are the adapter's instruments as its option chain loaded them on the paper
     /// gateway on 28 November 2026 (`load_contract_spec` with `build_options_chain`, GC on COMEX
-    /// and AAPL on SMART), when helix mapped GC to GLBX, the id they were written under.
+    /// and AAPL on SMART), when barents mapped GC to GLBX, the id they were written under.
     fn ib_options(json: &str) -> Vec<OptionContract> {
         let venues = option_venues(
             &[options_on("GC.XCEC", "OG"), options_on("AAPL.OPRA", "AAPL")],
@@ -652,7 +652,7 @@ mod tests {
             .collect()
     }
 
-    /// The option contracts of the DBN file `file` (`databento/test_data/`), as helix reads a
+    /// The option contracts of the DBN file `file` (`databento/test_data/`), as barents reads a
     /// fill's definition files (`databento::read_options`).
     fn dbn_options(file: &str) -> Vec<OptionContract> {
         let manifest = env!("CARGO_MANIFEST_DIR");
@@ -691,7 +691,7 @@ mod tests {
     }
 
     /// An option has one id across its sources: IB's client loading its series' chain live,
-    /// helix's fill reading its definition from a DBN file, and LSE's client streaming and filling
+    /// barents' fill reading its definition from a DBN file, and LSE's client streaming and filling
     /// it. A CME Group option is under its exchange's MIC, which Databento writes as its
     /// definition's exchange (`XCEC` for OG's), and an OPRA option under OPRA.
     #[rstest]
@@ -813,7 +813,7 @@ mod tests {
     /// adapter, and their history definitions source, its Databento decoder, give an option the id,
     /// strike, right, underlying and multiplier the option series reads, so that a live set is a
     /// backtest's. Their activations differ, IB's the expiry less 90 days, and neither is read;
-    /// their expiries are pinned apart. Helix relies on it in `option_series::set_at` live.
+    /// their expiries are pinned apart. Barents relies on it in `option_series::set_at` live.
     #[rstest]
     #[case::og_s_3700_call_of_january("OGF7 C3700", "definition_ogf7_c3700.dbn.zst")]
     #[case::aapl_s_355_call_of_december(
@@ -840,7 +840,7 @@ mod tests {
     /// close of AAPL's session on SMART, 16:15 New York, a quarter of an hour after Databento's,
     /// OPRA's last trade at 16:00 (`expiry_timestring_to_unix_nanos` takes a session's end where
     /// IB gives no last trade time). A live set of an OPRA series rotates that much after a
-    /// backtest's; helix does not translate it (see `option_series`'s README).
+    /// backtest's; barents does not translate it (see `option_series`'s README).
     #[rstest]
     #[case::og_s_at_one_instant(
         "OGF7 C3700",
@@ -869,7 +869,7 @@ mod tests {
     /// Pins that IB's expiry of a CME weekly option is the instant LSE's listing of it expires at,
     /// so that LSE's listing of a member of a live set, found by the expiry IB's definition gives
     /// (`lse::common::symbol::CmeOption::listing`), is the option's. IB's adapter takes a CME
-    /// option's expiry from IB's contract details (`expiry_timestring_to_unix_nanos`); helix relies
+    /// option's expiry from IB's contract details (`expiry_timestring_to_unix_nanos`); barents relies
     /// on it in the LSE client's lookup of every option it streams live. The definitions are of
     /// the paper gateway's GC chain on 28 November 2026, OG1Z6 P3200 and OG2Z6 P2900 expiring at
     /// 18:30 UTC on 4 and 11 December; LSE's listings its `cme_options` on GCG7 that day. Each of

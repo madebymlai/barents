@@ -254,7 +254,7 @@ fn data_config(
 /// other series.
 ///
 /// Each type must be registered before the run, as Nautilus decodes it by name
-/// (`nautilus_serialization::ensure_custom_data_registered`). helix registers its own types as the
+/// (`nautilus_serialization::ensure_custom_data_registered`). barents registers its own types as the
 /// process starts (`venues::register_custom_data`).
 ///
 /// # Errors

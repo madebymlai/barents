@@ -1,5 +1,5 @@
 [package]
-name = "helix-trader"
+name = "barents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -71,7 +71,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ustr = "1"
 
-# Nautilus' workspace lints (nautilus_trader's Cargo.toml), so that helix
+# Nautilus' workspace lints (nautilus_trader's Cargo.toml), so that barents
 # reads like the code it builds on; each crate takes them with
 # `[lints] workspace = true`.
 [workspace.lints.clippy]
@@ -344,7 +344,7 @@ nautilus-common = { workspace = true, features = [
 nautilus-core.workspace = true
 nautilus-data.workspace = true
 # `live` for its data client, which fill-catalog's node asks for history;
-# `arrow` for the Arrow schemas of its custom data types, which helix registers
+# `arrow` for the Arrow schemas of its custom data types, which barents registers
 # with every type it compiles (`venues::register_custom_data`).
 nautilus-databento = { workspace = true, features = ["arrow", "live"] }
 nautilus-execution.workspace = true
@@ -393,15 +393,15 @@ libc = "0.2"
 [dev-dependencies]
 # The `DataClient` trait of the test venues' data clients.
 async-trait.workspace = true
+# The crate's own `test-support`, for the unit tests and the binary the
+# integration tests run.
+barents = { path = ".", features = ["test-support"] }
 # The hooks of the demo test of the cTrader session's token renewal
 # (`tests/live/ctrader_token_demo.rs`).
 ctrader = { workspace = true, features = ["test-support"] }
 # The seeded generator of the tests' random draws, already in the tree through
 # tempfile.
 fastrand = "2.5"
-# The crate's own `test-support`, for the unit tests and the binary the
-# integration tests run.
-helix-trader = { path = ".", features = ["test-support"] }
 # The mock LSE peer and its captured payloads, for the tests of the LSE fill.
 lse = { workspace = true, features = ["test-support"] }
 nautilus-model = { workspace = true, features = ["test-support"] }
@@ -419,7 +419,7 @@ rstest.workspace = true
 [profile.dev]
 debug = "line-tables-only"
 
-# Dependencies at opt-level 1, helix's own crates at 0, as Nautilus builds
+# Dependencies at opt-level 1, barents' own crates at 0, as Nautilus builds
 # them: dependencies recompile rarely, and the backtests and trains of the
 # tests spend most of their time in them.
 [profile.dev.package."*"]

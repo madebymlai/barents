@@ -92,7 +92,7 @@ Config loading validates custom series in [`standard.rs`](standard.rs), rejectin
 - `identifier` or `metadata` on tick or bar series.
 - Two entries of the same type colliding on the same catalog directory (e.g., `US/10Y` and `US10Y`).
 - A dated contract listed alongside its rolling root with different metadata (`GCV26.XCEC` is allowed because `GC` never rolls through October; `GCZ26.XCEC` with conflicting metadata is rejected).
-- Unregistered custom type names (Helix registers all compiled custom types at startup via `venues::register_custom_data`).
+- Unregistered custom type names (Barents registers all compiled custom types at startup via `venues::register_custom_data`).
 - Metadata rejected by the type's history source (`venues::serves_custom`).
 
 Model strategies automatically receive custom series declared by their features via `on_data`, with root series rotating at rolls (`strategy::subscriptions`). Across commands: `fill-catalog` fills sourced custom series and skips catalog-only types; backtests and dataset runs replay per-slice at observation timestamps (warning on empty slices); live warmup fetches history as described in [Warmup custom data](#custom-data); live runs fail preflight if a custom type has no live stream (`venues::streams_custom`).
@@ -201,11 +201,11 @@ Decisions stay disabled until indicators initialize; model strategies additional
 
 ### Hold
 
-Temporary: `Warmup` buffers incoming live ticks and bars until the final historical window arrives, then replays them in arrival order while deduplicating anything already covered by history by event time (bars by close time), because Nautilus currently holds live data only for individual bar aggregators (helix-trader#16; upstream nautilus_trader#5675; see [`warmup/hold.rs`](warmup/hold.rs)). Book depth and deltas follow the same hold path via `model_data_hooks!`. Conversion pairs and quotes not read by any feature bypass feature delivery.
+Temporary: `Warmup` buffers incoming live ticks and bars until the final historical window arrives, then replays them in arrival order while deduplicating anything already covered by history by event time (bars by close time), because Nautilus currently holds live data only for individual bar aggregators (barents#16; upstream nautilus_trader#5675; see [`warmup/hold.rs`](warmup/hold.rs)). Book depth and deltas follow the same hold path via `model_data_hooks!`. Conversion pairs and quotes not read by any feature bypass feature delivery.
 
 ### Merge
 
-Temporary: Because each venue answers per-series windows asynchronously, `Warmup` merges historical data across series in `ts_init` order so multi-series features receive history in backtest replay order until Nautilus delivers cross-type ordered warmup (helix-trader#46; see [`warmup/merge.rs`](warmup/merge.rs)).
+Temporary: Because each venue answers per-series windows asynchronously, `Warmup` merges historical data across series in `ts_init` order so multi-series features receive history in backtest replay order until Nautilus delivers cross-type ordered warmup (barents#46; see [`warmup/merge.rs`](warmup/merge.rs)).
 
 - **Ordering**: Sorts by `ts_init` (live deduplication uses `ts_event` per series). Built bars timestamp at the latest underlying tick that closed them. Ties break in backtest order: custom data, ticks in catalog series order, then built bars.
 - **Completion and errors**: A series that completes or fails stops blocking others. The merge aborts warmup incomplete (naming the offending series) if buffered history exceeds the 2 GiB cap (`merge::HELD`) or if any series delivers out-of-order timestamps or windows.

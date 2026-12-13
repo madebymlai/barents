@@ -5,7 +5,7 @@
 //! Without commission the balance ends at 10042.00 EUR. Half spread 0.05 EUR on 20 shares is 1.00
 //! EUR.
 
-use helix_trader::backtest::{Commission, report};
+use barents::backtest::{Commission, report};
 use rstest::rstest;
 use rust_decimal::Decimal;
 

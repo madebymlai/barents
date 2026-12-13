@@ -17,7 +17,7 @@
 //! values greeks in single precision (`black_scholes_greeks`, `compute_greeks::<f32>`), so its
 //! flow matches to a relative 1e-5.
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::handle::{Mode, SettledRows},
     strategy::{
