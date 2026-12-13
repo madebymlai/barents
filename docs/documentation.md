@@ -1,6 +1,6 @@
 # Documentation
 
-Standards for Helix Trader's prose documentation (READMEs and guides) and code documentation (comments, doc comments, and Rustdoc), adapted from NautilusTrader's developer guides (`docs/developer_guide/{docs,markdown_style,coding_standards,rust}.md` in `nautilus_trader`). Test doc comments also follow [testing](testing.md#test-style).
+Standards for Barents' prose documentation (READMEs and guides) and code documentation (comments, doc comments, and Rustdoc), adapted from NautilusTrader's developer guides (`docs/developer_guide/{docs,markdown_style,coding_standards,rust}.md` in `nautilus_trader`). Test doc comments also follow [testing](testing.md#test-style).
 
 ## READMEs and guides
 
@@ -82,11 +82,11 @@ Annotate every doc example fence. See [testing](testing.md#running-tests) for ru
 
 ## Workarounds
 
-A workaround (admitted only once agreed; see [architecture](architecture.md)) is marked where it lives, in its code comment or README paragraph. Open the sentence with `Temporary`, state what Nautilus lacks and what Helix does instead, and cite the retiring issue (`nautilus_trader#N` when tracked upstream, else `helix-trader#N`):
+A workaround (admitted only once agreed; see [architecture](architecture.md)) is marked where it lives, in its code comment or README paragraph. Open the sentence with `Temporary`, state what Nautilus lacks and what Barents does instead, and cite the retiring issue (`nautilus_trader#N` when tracked upstream, else `barents#N`):
 
 ```rust
 // Temporary: the leverage, which the adapter does not read, through
-// OKX's bare API, until Nautilus' OKX client reads it: helix-trader#21.
+// OKX's bare API, until Nautilus' OKX client reads it: barents#21.
 ```
 
 Code in `src/` constructing a `nautilus_network` HTTP or WebSocket client directly bypasses an adapter and counts as a workaround; place its citation within the five lines above the call. Run `.pre-commit-hooks/check_workarounds.py --open` to find workarounds whose cited issues are closed and ready to retire.
@@ -101,13 +101,13 @@ Code in `src/` constructing a `nautilus_network` HTTP or WebSocket client direct
 
 Pre-commit hooks enforce the mechanical subset of this standard; code review checks the rest.
 
-| Hook                                                                     | Checks                                                                                                                                                                  |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `markdownlint`, `check-markdown-tables`                                  | Markdown syntax, heading hierarchy, list/fence spacing, and aligned GFM table padding                                                                                   |
-| `check-links-offline`                                                    | Relative internal Markdown links and `#fragment` anchors via `lychee`                                                                                                   |
-| `check-docs-conventions`                                                 | `# Errors`/`# Panics` lead-ins, bullet periods, signature matching, and crate `## Feature flags` lists                                                                  |
-| `check-nautilus-conventions`                                             | Box-style banner comments and ", got"                                                                                                                                   |
-| `typos`                                                                  | Misspellings                                                                                                                                                            |
-| `check-unicode-typography`, `check-non-latin-text`, `check-hidden-chars` | Typographic dashes/quotes, non-Latin text, and hidden control characters                                                                                                |
-| `check-workarounds`                                                      | Workaround markers (`Temporary`, "workaround", "hack", "until ... is fixed") and direct `nautilus_network` clients cite a `nautilus_trader#N` or `helix-trader#N` issue |
-| `cargo-doc`                                                              | Broken intra-doc links in Rustdoc                                                                                                                                       |
+| Hook                                                                     | Checks                                                                                                                                                             |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `markdownlint`, `check-markdown-tables`                                  | Markdown syntax, heading hierarchy, list/fence spacing, and aligned GFM table padding                                                                              |
+| `check-links-offline`                                                    | Relative internal Markdown links and `#fragment` anchors via `lychee`                                                                                              |
+| `check-docs-conventions`                                                 | `# Errors`/`# Panics` lead-ins, bullet periods, signature matching, and crate `## Feature flags` lists                                                             |
+| `check-nautilus-conventions`                                             | Box-style banner comments and ", got"                                                                                                                              |
+| `typos`                                                                  | Misspellings                                                                                                                                                       |
+| `check-unicode-typography`, `check-non-latin-text`, `check-hidden-chars` | Typographic dashes/quotes, non-Latin text, and hidden control characters                                                                                           |
+| `check-workarounds`                                                      | Workaround markers (`Temporary`, "workaround", "hack", "until ... is fixed") and direct `nautilus_network` clients cite a `nautilus_trader#N` or `barents#N` issue |
+| `cargo-doc`                                                              | Broken intra-doc links in Rustdoc                                                                                                                                  |

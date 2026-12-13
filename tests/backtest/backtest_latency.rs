@@ -4,7 +4,7 @@
 //! on the quote it was sent on. IC's quotes come at :07.250 and :37.750 each minute, so a command
 //! sent on the hour fills on the quote at :37.750: the buy at 4000.20, the close at 4000.00.
 
-use helix_trader::backtest::{Backtest, Latency};
+use barents::backtest::{Backtest, Latency};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_model::{
     data::BarType,

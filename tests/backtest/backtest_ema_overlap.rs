@@ -13,7 +13,7 @@
 
 use std::process::Command;
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     strategy::{Series, ema::EmaCross},
 };
@@ -101,7 +101,7 @@ fn a_plain_backtest_warms_up_before_start_and_suppresses_warmup_crosses() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

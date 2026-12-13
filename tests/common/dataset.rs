@@ -12,7 +12,7 @@
 
 use std::{cell::RefCell, path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
@@ -134,7 +134,7 @@ impl DataActor for ModelProbe {
         Rc::clone(&self.model).start(self)
     }
 
-    helix_trader::model_data_hooks!(model);
+    barents::model_data_hooks!(model);
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if decide::is_decision(event) {

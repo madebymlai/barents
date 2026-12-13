@@ -16,7 +16,7 @@
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{
         requirements::{CatalogSeries, DataRequirements},
@@ -42,7 +42,7 @@ use nautilus_trading::{
 
 use crate::common;
 
-const TRADER: &str = "HELIXTEST-046";
+const TRADER: &str = "BARENTSTEST-046";
 const WARMUP: SignedDuration = SignedDuration::from_hours(72);
 
 fn composite() -> BarType {

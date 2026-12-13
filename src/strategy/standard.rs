@@ -501,7 +501,7 @@ impl DataConfig {
                     format!(
                         "Nautilus has no custom data type {} registered, so it reads none of \
                          {custom}: it decodes custom data by its type's registered schema, and \
-                         helix registers each type it compiles as it starts",
+                         barents registers each type it compiles as it starts",
                         custom.type_name()
                     ),
                 ));
@@ -1929,7 +1929,7 @@ mod tests {
         );
     }
 
-    /// Nautilus' Databento adapter is compiled in, so helix registers its imbalances and
+    /// Nautilus' Databento adapter is compiled in, so barents registers its imbalances and
     /// statistics. No row routes them, so each is the catalog's.
     #[rstest]
     fn databento_s_custom_series_load_as_the_catalog_s() {
@@ -2329,7 +2329,7 @@ mod tests {
         );
     }
 
-    /// IB's account, as helix configures it, has no base currency, so only the sizer converts, at
+    /// IB's account, as barents configures it, has no base currency, so only the sizer converts, at
     /// the pairs' venue.
     #[rstest]
     #[case::of_ib_for_futures_on_cme(converting(r#"["EUR/USD.IDEALPRO"]"#), "EUR/USD.IDEALPRO")]

@@ -197,7 +197,7 @@ mod tests {
 
         let client = factory
             .create(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 factory.name(),
                 &config,
                 cache.into(),

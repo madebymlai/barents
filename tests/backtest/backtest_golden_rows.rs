@@ -17,7 +17,7 @@
 
 use std::{fmt::Write as _, fs, path::Path};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
         dataset::{self, DatasetRow},

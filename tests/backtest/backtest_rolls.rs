@@ -11,7 +11,7 @@
 
 use std::{cell::RefCell, num::NonZeroUsize, path::Path, rc::Rc, sync::Arc};
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     model::features::FeatureSet,
     rolls::{Roller, Transition},

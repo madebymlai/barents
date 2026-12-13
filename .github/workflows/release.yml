@@ -33,12 +33,12 @@ jobs:
           version="$(python3 -c "import tomllib
           manifest = tomllib.load(open('Cargo.toml', 'rb'))
           print(manifest['workspace']['package']['version'])")"
-          if [[ "$(sed -n '1p' RELEASES.md)" != "# Helix Trader ${version}" ]]; then
-            echo "::error::RELEASES.md does not start with Helix Trader ${version}, Cargo.toml's version."
+          if [[ "$(sed -n '1p' RELEASES.md)" != "# Barents ${version}" ]]; then
+            echo "::error::RELEASES.md does not start with Barents ${version}, Cargo.toml's version."
             exit 1
           fi
           if grep -qx 'Released on TBD (UTC).' <(sed -n '3p' RELEASES.md); then
-            echo "Helix Trader ${version} is not released yet."
+            echo "Barents ${version} is not released yet."
             exit 0
           fi
           if git ls-remote --exit-code --tags origin "refs/tags/v${version}" > /dev/null; then
@@ -52,7 +52,7 @@ jobs:
         if: steps.notes.outputs.version != ''
         run: |
           gh release create "v${VERSION}" --target "$GITHUB_SHA" \
-            --title "Helix Trader ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "Barents ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.notes.outputs.version }}

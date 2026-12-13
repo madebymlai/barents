@@ -30,7 +30,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y mold clang libclang-dev cmake protobuf-compiler
 
       # The workspace's one Nautilus pin, moved to develop's head: a failure
-      # here is a change upstream helix must follow before its next pin bump
+      # here is a change upstream barents must follow before its next pin bump
       - name: Point the Nautilus pin at develop
         run: |
           rev="$(grep -oE 'rev = "[0-9a-f]{40}"' Cargo.toml | head -1 | grep -oE '[0-9a-f]{40}')"
@@ -102,7 +102,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Fails when nautilus_engineering changed a file helix vendors: run
+      # Fails when nautilus_engineering changed a file barents vendors: run
       # the same update from a checkout of it, then the renderer, and commit
       - name: Check the vendored files are current
         run: |-

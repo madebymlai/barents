@@ -99,7 +99,7 @@ Live option series pass `option_underlyings` to LSE's client ([Option series liv
 
 ### Stream limits
 
-Exceeding a CME plan's concurrent contract cap causes LSE to close the WebSocket with code `1008` (non-reconnecting). For CME Group option series, Helix queries `/v3/usage` before startup (`venues::stream_limits`) and rejects or shuts down runs whose active options, backing futures, and other CME Group quote/trade/internal-bar inputs, counted across the four MICs, exceed the plan limit (counted per process, excluding external runs on the same key).
+Exceeding a CME plan's concurrent contract cap causes LSE to close the WebSocket with code `1008` (non-reconnecting). For CME Group option series, Barents queries `/v3/usage` before startup (`venues::stream_limits`) and rejects or shuts down runs whose active options, backing futures, and other CME Group quote/trade/internal-bar inputs, counted across the four MICs, exceed the plan limit (counted per process, excluding external runs on the same key).
 
 ## Backtest
 

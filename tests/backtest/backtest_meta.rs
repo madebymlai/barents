@@ -13,7 +13,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
         features::FeatureSet,
@@ -240,7 +240,7 @@ fn by_day(record: &crate::common::dataset::Record) -> Vec<Vec<(f64, Option<R>)>>
 
 /// Publishes the model sets of the span's first two retrain times: a long of `r(4)` beside a meta
 /// of `r(6)`, and a long of `r(5)` beside `second_meta`.
-fn publish_two(models: &Path, second_meta: helix_trader::model::store::StoredModel) {
+fn publish_two(models: &Path, second_meta: barents::model::store::StoredModel) {
     let (start, _) = span();
     let long = |tenths| baseline_of(&features(), &long_only(), Side::Long, tenths);
     let first_meta = meta_baseline_of(&features(), &long_only(), 6);

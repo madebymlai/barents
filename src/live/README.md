@@ -1,20 +1,20 @@
 # Running live
 
-`helix-trader live` runs one strategy in a Nautilus `LiveNode` against a live or paper/demo venue. Run only one live node per process because Nautilus owns process-wide logging and runtime state.
+`barents live` runs one strategy in a Nautilus `LiveNode` against a live or paper/demo venue. Run only one live node per process because Nautilus owns process-wide logging and runtime state.
 
 Validate on a paper or demo account and review venue restrictions before enabling real orders: [IB](../venues/ib/README.md), [IC Markets](../venues/ic/README.md), [Pepperstone](../venues/pepperstone/README.md), [OKX](../venues/okx/README.md). See [Strategy](../strategy/README.md) for configuration and warmup, and [Model](../model/README.md) for model strategy internals.
 
 ```sh
-helix-trader live ema --config ema.toml
+barents live ema --config ema.toml
 ```
 
-Run `helix-trader live --help` for CLI flags. The command loads `.env` without overriding existing environment variables; keep credentials out of source control. It starts or reuses Redis and (when needed) IB Gateway. Stop the node cleanly with `SIGINT` or `SIGTERM`.
+Run `barents live --help` for CLI flags. The command loads `.env` without overriding existing environment variables; keep credentials out of source control. It starts or reuses Redis and (when needed) IB Gateway. Stop the node cleanly with `SIGINT` or `SIGTERM`.
 
 ## Running multiple processes
 
 - Give each process a unique trader ID.
 - Give each IB process a distinct client ID; IDs divisible by 1000 are rejected.
-- Processes sharing one venue account must use distinct trader ID tags (the suffix after the final hyphen). Nautilus embeds only that tag in client order, order list, and position IDs, so `HELIX-001` and `OTHER-001` collide.
+- Processes sharing one venue account must use distinct trader ID tags (the suffix after the final hyphen). Nautilus embeds only that tag in client order, order list, and position IDs, so `BARENTS-001` and `OTHER-001` collide.
 
 ## Startup and routing
 
@@ -42,7 +42,7 @@ Each instrument's venue selects its live data client and execution broker from t
 - **`LSEDGE`, the CME Group venues (`XCME`, `XCBT`, `XNYM`, `XCEC`), `XNAS`, `OPRA`**: Live data routes to [LSE](../venues/lse/README.md). `LSEDGE` has no broker; the CME Group venues, `XNAS`, and `OPRA` execute through IB.
 - **All other venues**: Live data routes to IB's data client by explicit venue route (`RoutingConfig::venues`), and execution routes to IB as the default execution client.
 
-Helix does not configure a default data client. Nautilus' data engine assigns the first data client registered without venue routes as default in `HashMap` order, so nothing in Helix relies on default data routing: every venue has an explicit route, and client-targeted requests (warmup definitions, roller post-roll contracts) name their client directly. `src/venues/mod.rs` tests routing under both client registration orders.
+Barents does not configure a default data client. Nautilus' data engine assigns the first data client registered without venue routes as default in `HashMap` order, so nothing in Barents relies on default data routing: every venue has an explicit route, and client-targeted requests (warmup definitions, roller post-roll contracts) name their client directly. `src/venues/mod.rs` tests routing under both client registration orders.
 
 ### Definitions and position modes
 
@@ -92,22 +92,22 @@ Set `DOCKER_HOST` when using a non-default socket such as Podman. Redis binds to
 
 ### Cache scope and reconciliation limits
 
-`helix-redis` persists execution cache entries on the `helix-redis-data` Docker volume, keyed by trader ID across runs and venues. Market data and strategy state are not persisted; warmup rebuilds them. Closed entries are purged from memory, not from Redis.
+`barents-redis` persists execution cache entries on the `barents-redis-data` Docker volume, keyed by trader ID across runs and venues. Market data and strategy state are not persisted; warmup rebuilds them. Closed entries are purged from memory, not from Redis.
 
 - **Open-order check**: Uses Nautilus' default open-only mode (`open_check_open_only`). Any cached open order missing from the venue's open-order list is queried individually (completed orders on IB, order ID lookup on OKX, order list since creation on cTrader). Orders the venue no longer reports (such as an IB order rejected while the node was down) remain open in cache and can stall a strategy waiting on them. Full-history mode stays disabled because cTrader's bulk reconciliation report lists open orders only.
 - **Position check**: When local and venue positions diverge, Nautilus queries fills over the last 60 minutes (`position_check_lookback_mins`). Fills missed during longer outages are reconciled with synthetic fills rather than actual venue fills.
-- **Lost entry orders**: If Redis loses an open position's entry order (deleted keys or crash before persistence), reconciliation imports it as an external order without Helix's time-limit tag. Close such positions manually.
+- **Lost entry orders**: If Redis loses an open position's entry order (deleted keys or crash before persistence), reconciliation imports it as an external order without Barents' time-limit tag. Close such positions manually.
 
 ### Resetting a trader's cache
 
 Stop the trader first, then delete only that trader's Redis keys (substituting your trader ID):
 
 ```sh
-docker exec helix-redis redis-cli --scan --pattern 'trader-HELIX-001:*' \
-  | xargs -r docker exec -i helix-redis redis-cli del
+docker exec barents-redis redis-cli --scan --pattern 'trader-BARENTS-001:*' \
+  | xargs -r docker exec -i barents-redis redis-cli del
 ```
 
-This deletes execution history across all venues for that trader ID while leaving venue orders/positions, the catalog, staging files, and other traders untouched. Avoid full Redis flushes when multiple traders share `helix-redis`. Reconcile live account state before restarting.
+This deletes execution history across all venues for that trader ID while leaving venue orders/positions, the catalog, staging files, and other traders untouched. Avoid full Redis flushes when multiple traders share `barents-redis`. Reconcile live account state before restarting.
 
 ## Recording and recovery
 
@@ -152,7 +152,7 @@ Model strategies read their configured model store and train using `[model].data
 
 ### Retrain actor
 
-When `[model].retrain` is configured, Helix registers a Nautilus actor named `RETRAIN-<strategy id>` before the strategy ([`launcher.rs`](../model/launcher.rs)). At each epoch-aligned grid timestamp `t`, it spawns `helix-trader train --at t` in a child process (required because Nautilus allows only one node per process). Even if execution is delayed, `t` remains both the data cutoff and the model set's `valid_from` timestamp (see [Model scheduling](../model/README.md#scheduling)).
+When `[model].retrain` is configured, Barents registers a Nautilus actor named `RETRAIN-<strategy id>` before the strategy ([`launcher.rs`](../model/launcher.rs)). At each epoch-aligned grid timestamp `t`, it spawns `barents train --at t` in a child process (required because Nautilus allows only one node per process). Even if execution is delayed, `t` remains both the data cutoff and the model set's `valid_from` timestamp (see [Model scheduling](../model/README.md#scheduling)).
 
 Before launching `train --at t`, the actor checks `ParquetDataCatalog::query_last_timestamp` for every required bar source and tick series and waits until all reach at or past `t`:
 

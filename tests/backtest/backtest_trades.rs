@@ -23,7 +23,7 @@ use arrow::{
     array::{Array, BooleanArray, Float64Array, StringArray, TimestampNanosecondArray},
     record_batch::RecordBatch,
 };
-use helix_trader::backtest::Trades;
+use barents::backtest::Trades;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::live::block_on_nautilus_with;
 use nautilus_persistence::backend::parquet::io::{
@@ -158,7 +158,7 @@ fn a_backtest_given_a_trades_file_writes_its_positions_there_and_says_so() {
     std::fs::write(&config, trades::ema_toml("")).unwrap();
     let path = dir.path().join("out").join("trades.parquet");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

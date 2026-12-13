@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Behavior that contradicts helix's documented or intended design
+about: Behavior that contradicts barents' documented or intended design
 labels:
   - bug
 ---
@@ -15,15 +15,15 @@ labels:
 
 Use this template only for an issue that fits the **Bug** definition.
 
-| Term                    | Definition                                                                                            |
-| ----------------------- | ----------------------------------------------------------------------------------------------------- |
-| **Bug**                 | Helix behaves against its design as its code, docs or `--help` state it: the implementation is wrong. |
-| **Enhancement request** | Helix behaves as designed, but the design should change, or it lacks the behavior.                    |
-| **Upstream gap**        | Nautilus lacks what helix needs, or is wrong, and helix works around it.                              |
+| Term                    | Definition                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------- |
+| **Bug**                 | Barents behaves against its design as its code, docs or `--help` state it: the implementation is wrong. |
+| **Enhancement request** | Barents behaves as designed, but the design should change, or it lacks the behavior.                    |
+| **Upstream gap**        | Nautilus lacks what barents needs, or is wrong, and barents works around it.                            |
 
 **Note:**
 
-- A bug in Nautilus itself is reported upstream; open an upstream tracking issue here if helix
+- A bug in Nautilus itself is reported upstream; open an upstream tracking issue here if barents
   works around it.
 - Every venue, instrument, order type and setting that a config passing validation can select is
   supported: a bug on any path such a config reaches is a bug, however unusual the combination.
@@ -33,7 +33,7 @@ Use this template only for an issue that fits the **Bug** definition.
 - [ ] I've re-read the owning module's README and the command's `--help`.
 - [ ] I've searched existing issues to avoid duplicates.
 - [ ] I've reproduced it on a recent `develop`, at the commit given below.
-- [ ] I've checked the wrong behavior is helix's, not Nautilus' at the pinned rev.
+- [ ] I've checked the wrong behavior is barents', not Nautilus' at the pinned rev.
 
 ## Expected behavior
 

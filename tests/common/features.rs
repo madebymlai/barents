@@ -3,7 +3,7 @@
 //! It offers Nautilus' simple moving average, built from its constructor's arguments (`SmaArgs`),
 //! and `[indicators]` tables of TOML text.
 
-use helix_trader::strategy::{IndicatorArgs, IndicatorsConfig};
+use barents::strategy::{IndicatorArgs, IndicatorsConfig};
 use nautilus_indicators::average::sma::SimpleMovingAverage;
 use nautilus_model::enums::PriceType;
 use serde::{Deserialize, Serialize};

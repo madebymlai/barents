@@ -1,6 +1,6 @@
 # Backtesting
 
-`helix-trader backtest` replays one strategy in a Nautilus `BacktestNode` over a local Parquet catalog. See the [root README](../../README.md) for quick start, `helix-trader backtest --help` for CLI options, and [Architecture](../../docs/architecture.md) for process constraints.
+`barents backtest` replays one strategy in a Nautilus `BacktestNode` over a local Parquet catalog. See the [root README](../../README.md) for quick start, `barents backtest --help` for CLI options, and [Architecture](../../docs/architecture.md) for process constraints.
 
 Every backtest requires a starting balance and a commission model (fixed per order, rate on fill notional, or amount per unit of quantity). Choose values that match your target venue and instrument.
 

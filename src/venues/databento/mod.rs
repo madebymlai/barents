@@ -1333,7 +1333,7 @@ mod tests {
 
     /// Pins that Nautilus' Databento loader maps each CME Group MIC to `GLBX.MDP3`
     /// (`apply_default_venue_dataset_mappings`, `loader.rs`), which publishers.json lists under
-    /// `GLBX` alone. Helix sets no `venue_dataset_map`: `within_datasets`, `available_end` and
+    /// `GLBX` alone. Barents sets no `venue_dataset_map`: `within_datasets`, `available_end` and
     /// Databento's client find a CME Group venue's dataset by it.
     #[rstest]
     #[case::cme("ESZ26.XCME")]

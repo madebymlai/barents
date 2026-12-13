@@ -44,7 +44,7 @@ pub struct DataRequirements {
     ///
     /// - Only its type's row routes a series (`venues::serves_custom`), whatever its identifier.
     /// - A series whose type has no row or no history source is written into the catalog from
-    ///   outside helix.
+    ///   outside barents.
     /// - A live run refuses a series whose type's live data does not stream
     ///   (`venues::streams_custom`).
     /// - A custom series brings no instrument.

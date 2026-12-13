@@ -1,19 +1,35 @@
 <!-- markdownlint-disable-next-line MD041 -->
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-dark.svg" alt="Barents" width="520">
+  </picture>
 </p>
 
 ## Introduction
 
-Helix Trader is a pure-Rust trading system built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) for multi-asset, multi-venue strategies.
+Barents is a pure-Rust trading system built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) for multi-asset, multi-venue strategies.
 
 Data collection, model training, out-of-sample backtesting, and live execution run from a single strategy implementation and configuration. Bar construction, warmup, risk sizing, currency conversion, and venue account semantics stay aligned between simulation and live runs, reducing deployment divergence while keeping strategy code focused on trading logic.
 
 Model-driven strategies learn from full trade simulations, capturing spread, commissions, latency, and exit behavior in risk-normalized returns. Models train walk-forward with out-of-fold calibration and refresh on schedule during live runs without interrupting execution.
 
-Helix decouples market data from order execution per venue, pairing dedicated historical and live feeds with execution brokers without changing strategy code. Contract lifecycles such as futures rolls and rotating option chains stay consistent across historical fills, backtests, and live sessions.
+Barents decouples market data from order execution per venue, pairing dedicated historical and live feeds with execution brokers without changing strategy code. Contract lifecycles such as futures rolls and rotating option chains stay consistent across historical fills, backtests, and live sessions.
 
 Live sessions validate feeds, instruments, and account configuration before connecting so errors surface at startup. Open orders and positions reconcile across restarts, and incoming live data records back into the local catalog for future research and retraining.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/barents-chart-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/barents-chart-light.png">
+    <img src="docs/assets/barents-chart-dark.png" alt="1611 Dutch Arctic chart of the Barents Sea" width="100%">
+  </picture>
+</p>
+
+> *Barents - after the Arctic Barents Sea, named for Dutch navigator Willem Barentsz.*
+>
+> *An open Arctic sea where Atlantic and polar currents meet. Here, multi-venue data, walk-forward modeling, and live execution meet in one codebase.*
 
 ## Quick start
 
@@ -24,7 +40,7 @@ Live sessions validate feeds, instruments, and account configuration before conn
 
 ### Build and run
 
-Helix ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IC Markets setup](src/venues/ic/README.md), create `.env` from [.env.example](.env.example), and build the binary:
+Barents ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IC Markets setup](src/venues/ic/README.md), create `.env` from [.env.example](.env.example), and build the binary:
 
 ```sh
 cargo build --release
@@ -34,23 +50,23 @@ Four commands take a strategy from historical data to live execution (rule-based
 
 ```sh
 # 1. Pull required instrument definitions and historical series into a catalog
-target/release/helix-trader fill-catalog model_ema \
+target/release/barents fill-catalog model_ema \
   --config config/model_ema.toml --start 2026-01-01 --end 2026-10-01
 
 # 2. (Model strategies) Build datasets and publish walk-forward models
-target/release/helix-trader train model_ema \
+target/release/barents train model_ema \
   --config config/model_ema.toml --from 2026-03-01 --to 2026-10-01
 
 # 3. Replay out of sample with explicit fees, balance, and optional latency
-target/release/helix-trader backtest model_ema \
+target/release/barents backtest model_ema \
   --config config/model_ema.toml --start 2026-03-01 --end 2026-10-01 \
   --commission-rate 0.00003 --balance "100000 USD"
 
 # 4. Run paper/demo or live with warmup, reconciliation, recording, and retrains
-target/release/helix-trader live model_ema --config config/model_ema.toml
+target/release/barents live model_ema --config config/model_ema.toml
 ```
 
-Run `helix-trader <command> --help` for full CLI options. Live trading can place real orders; review [Live](src/live/README.md) and the target venue guide for account mode and credential setup, and run reference examples on paper or demo accounts only.
+Run `barents <command> --help` for full CLI options. Live trading can place real orders; review [Live](src/live/README.md) and the target venue guide for account mode and credential setup, and run reference examples on paper or demo accounts only.
 
 ## Tests
 

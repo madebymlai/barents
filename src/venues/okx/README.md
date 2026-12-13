@@ -19,7 +19,7 @@ Definitions are fetched directly from OKX's public API and enriched with account
 
 ## Account setup
 
-1. Set `OKX_ENVIRONMENT` (`demo` or `live`) and `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` in the environment or `.env`. Keys are region- and environment-specific; Helix targets EEA endpoints (EEA retail accounts trade X-Perps rather than global USDT swaps, and demo/live contract lists can differ).
+1. Set `OKX_ENVIRONMENT` (`demo` or `live`) and `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` in the environment or `.env`. Keys are region- and environment-specific; Barents targets EEA endpoints (EEA retail accounts trade X-Perps rather than global USDT swaps, and demo/live contract lists can differ).
 2. Set the account to **one-way (net)** position mode. Startup rejects hedge/long-short mode without altering account settings.
 3. Configure cross-margin leverage manually per instrument on OKX before filling its catalog definition. All orders submit in cross margin.
 4. Disable hyphens in client order IDs (OKX rejects hyphens):
@@ -31,7 +31,7 @@ Definitions are fetched directly from OKX's public API and enriched with account
 
 Live startup loads definitions from `--catalog` (failing if missing) and verifies live account leverage matches stored definition margins without modifying leverage.
 
-Temporary: Helix reads account leverage directly via signed `GET /api/v5/account/leverage-info` ([`account.rs`](account.rs)) until Nautilus' OKX adapter exposes account leverage (helix-trader#21).
+Temporary: Barents reads account leverage directly via signed `GET /api/v5/account/leverage-info` ([`account.rs`](account.rs)) until Nautilus' OKX adapter exposes account leverage (barents#21).
 
 ## Funding and margins
 

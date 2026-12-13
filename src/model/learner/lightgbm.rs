@@ -35,7 +35,7 @@ pub struct LightGbmConfig {
     pub min_data_in_leaf: u32,
     /// The least sum of hessians in a leaf.
     ///
-    /// Under L2 regression with helix's uniqueness weights (`model::spans`), each row's hessian is
+    /// Under L2 regression with barents' uniqueness weights (`model::spans`), each row's hessian is
     /// its uniqueness weight, so this counts the leaf's independent horizons (equal to rows when
     /// spans do not overlap).
     #[serde(default = "default_min_sum_hessian_in_leaf")]
@@ -46,7 +46,7 @@ pub struct LightGbmConfig {
     #[builder(default = default_feature_fraction())]
     pub feature_fraction: f64,
     /// The L2 penalty on a leaf's output, in the leaf's hessian: a leaf of hessian `h` steps
-    /// `h / (h + lambda_l2)` of its unpenalized step, so under L2 regression with helix's
+    /// `h / (h + lambda_l2)` of its unpenalized step, so under L2 regression with barents'
     /// uniqueness weights it is counted in horizons, as `min_sum_hessian_in_leaf` is.
     #[serde(default, skip_serializing_if = "is_nought")]
     #[builder(default)]

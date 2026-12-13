@@ -8,8 +8,8 @@
 //! (`history_event`), which the data engine's `update_catalog` does not write back, so
 //! `IbHistory::fill` fetches and writes IB's answers itself. `nautilus_trader#5472` is closed, but
 //! Nautilus has yet to send IB's answers as completed envelopes; once it does, IB fills through the
-//! node as LSE and IC do (see `catalog::NodeFill`), and `fill` and `data` go: helix-trader#4
-//! (<https://github.com/madebymlai/helix-trader/issues/4>).
+//! node as LSE and IC do (see `catalog::NodeFill`), and `fill` and `data` go: barents#4
+//! (<https://github.com/madebymlai/barents/issues/4>).
 //!
 //! History uses `HistoricalInteractiveBrokersClient`, which needs no node, on the connection that
 //! `connected` makes.
@@ -187,7 +187,7 @@ impl IbHistory {
 
     /// Fills `catalog` with `slices` of series IB serves (`serves`) and holds (`check_held`).
     ///
-    /// Temporary until Nautilus sends IB's answers as completed envelopes (helix-trader#4). Then IB
+    /// Temporary until Nautilus sends IB's answers as completed envelopes (barents#4). Then IB
     /// fills through the node.
     ///
     /// # Errors
@@ -862,7 +862,7 @@ fn second_of(at: Timestamp) -> anyhow::Result<Timestamp> {
 ///
 /// The adapter sends one request over the whole window as one request between its bounds
 /// (`nautilus_trader#5621`). That took 1,164 s for a year of minute bars, against 60 s (measured
-/// 2026-11-08). Temporary, as IB's fill: it goes with it (helix-trader issue #4).
+/// 2026-11-08). Temporary, as IB's fill: it goes with it (barents issue #4).
 async fn walk_back(
     start: Timestamp,
     end: Timestamp,

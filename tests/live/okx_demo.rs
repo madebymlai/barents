@@ -18,7 +18,7 @@
 //! NAUTILUS_OKX_RUN=1 cargo test --test live okx_demo:: -- --nocapture
 //! ```
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::ema::{EmaCross, EmaCrossConfig},
 };
@@ -99,7 +99,7 @@ async fn an_okx_run_passes_the_account_checks_then_is_refused_at_another_leverag
     // Outside the catalog, as `Live` requires
     let staging = tempfile::tempdir().unwrap();
     let live = Live {
-        trader_id: TraderId::from("HELIXTEST-001"),
+        trader_id: TraderId::from("BARENTSTEST-001"),
         venues: crate::venues(&[]),
         logging: LoggerConfig::default(),
         catalog: catalog.path().to_path_buf(),
@@ -129,5 +129,5 @@ async fn an_okx_run_passes_the_account_checks_then_is_refused_at_another_leverag
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(staged, ["HELIXTEST-001.instance-id"]);
+    assert_eq!(staged, ["BARENTSTEST-001.instance-id"]);
 }

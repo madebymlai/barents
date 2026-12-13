@@ -173,8 +173,8 @@ fn argv<'a>(parts: &[&[&'a str]]) -> Vec<&'a str> {
     &["--dataset-balance"]
 )]
 #[case::a_trader_id_nautilus_refuses(
-    argv(&[&LIVE, &["--trader-id", "HELIX"]]),
-    &["--trader-id", "HELIX"]
+    argv(&[&LIVE, &["--trader-id", "BARENTS"]]),
+    &["--trader-id", "BARENTS"]
 )]
 #[case::live_given_a_leverage(argv(&[&LIVE, &["--leverage", "10"]]), &["--leverage"])]
 #[case::live_given_a_retrain_commission(
@@ -275,7 +275,7 @@ fn the_binary_refuses_a_command_line_naming_why_and_runs_nothing(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("bad.toml"), BAD_CONFIG).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .env_clear()
         .current_dir(dir.path())
         .args(&argv)
@@ -379,7 +379,7 @@ fn the_binary_refuses_an_option_series_it_cannot_read_naming_its_entry(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ema.toml"), reading_options(&entry)).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .env_clear()
         .current_dir(dir.path())
         .args(argv(&[&BACKTEST, &COSTS]))
@@ -487,7 +487,7 @@ fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_un
         ])
         .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .env_clear()
         .current_dir(dir.path())
         .args([

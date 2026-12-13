@@ -17,7 +17,7 @@
 
 use std::{any::Any, cell::RefCell, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     model::{
         blueprint::ModelBlueprint,
         decide,
@@ -427,7 +427,7 @@ impl DataActor for Reading {
         Rc::clone(&self.model).start(self)
     }
 
-    helix_trader::model_data_hooks!(model);
+    barents::model_data_hooks!(model);
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if decide::is_decision(event) {
@@ -462,7 +462,7 @@ fn run_answering(
     limits: StreamLimits,
 ) -> Ran {
     // Before the clock is read: the expiries are seconds away
-    let _turn = helix_trader::live::node::turn();
+    let _turn = barents::live::node::turn();
     let now = get_atomic_clock_realtime().get_time_ns();
     let front = UnixNanos::from(now.as_u64() + 3_000_000_000);
     let next = UnixNanos::from(front.as_u64() + DAY_NS);

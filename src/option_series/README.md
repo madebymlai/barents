@@ -32,7 +32,7 @@ Active contracts are filtered from Nautilus' cache (`Cache::instruments`) by ven
 
 ## Underlyings
 
-For an option series on a futures root, Helix also subscribes to and replays trades for every dated future backing an active option (`OptionSeries::future_of`, `OptionSet::underlyings`, such as `GCV26` for October `OG` options). This keeps Nautilus' cache populated with the underlying price that `GreeksCalculator` reads (`Cache::price`, `PriceType::Mid` then `Last`), even when that future is not the roll calendar's front contract.
+For an option series on a futures root, Barents also subscribes to and replays trades for every dated future backing an active option (`OptionSeries::future_of`, `OptionSet::underlyings`, such as `GCV26` for October `OG` options). This keeps Nautilus' cache populated with the underlying price that `GreeksCalculator` reads (`Cache::price`, `PriceType::Mid` then `Last`), even when that future is not the roll calendar's front contract.
 
 - Backing futures trades update the cache only; features attached to the option series receive option trades exclusively.
 - Non-root underlyings (`SPX.OPRA`, `SPXW.OPRA`) do not auto-load an underlying series because no provider defines OPRA index/equity roots as traded instruments here. Declare a separate series if a feature needs the underlying price.
@@ -73,7 +73,7 @@ Products with no definitions or wrong underlyings fail before the node starts. S
 
 Live runs fetch option definitions from the venue's live definitions client (`venues::option_definitions`, IB for the CME Group venues and `OPRA`; see [IB option series](../venues/ib/README.md#option-series)).
 
-At startup, a model strategy requests definitions (`Rotator::live`, `Rotator::request`). Once the response arrives (`ModelHandle::on_data_response`), Helix computes initial sets, runs catalog-first warmup for active contracts and backing futures, and subscribes to live trades on LSE (CME Group venues at CME Level 1; `OPRA` via underlying chains; see [LSE live](../venues/lse/README.md#option-series)). Decisions wait until warmup finishes.
+At startup, a model strategy requests definitions (`Rotator::live`, `Rotator::request`). Once the response arrives (`ModelHandle::on_data_response`), Barents computes initial sets, runs catalog-first warmup for active contracts and backing futures, and subscribes to live trades on LSE (CME Group venues at CME Level 1; `OPRA` via underlying chains; see [LSE live](../venues/lse/README.md#option-series)). Decisions wait until warmup finishes.
 
 ### Start failures
 

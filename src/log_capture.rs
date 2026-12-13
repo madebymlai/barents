@@ -20,7 +20,7 @@ impl log::Log for Captured {
 
 static CAPTURED: Captured = Captured(Mutex::new(Vec::new()));
 
-const ALONE: &str = "HELIX_TRADER_TEST_ALONE";
+const ALONE: &str = "BARENTS_TEST_ALONE";
 
 /// Returns whether this process is the one running test `name` in `module` alone.
 ///

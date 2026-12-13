@@ -10,7 +10,7 @@
 
 use std::{any::Any, cell::RefCell, path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         config::{Level, Margins, ModelConfig, SideMargin},
         dataset::DatasetRow,
@@ -497,7 +497,7 @@ fn overlapping_decisions_settle_independently_but_executable_entries_wait_until_
     let outcomes: Vec<_> = rows
         .iter()
         .map(|row| {
-            let side = |o: helix_trader::model::targets::Outcome| (o.exit, o.pnl);
+            let side = |o: barents::model::targets::Outcome| (o.exit, o.pnl);
             (
                 row.decision.ts_event,
                 row.settled_at,

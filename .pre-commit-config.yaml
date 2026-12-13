@@ -136,7 +136,7 @@ repos:
     hooks:
       - id: check-workarounds
         name: check workarounds cite their issue
-        description: A workaround cites the nautilus_trader or helix-trader issue that retires it
+        description: A workaround cites the nautilus_trader or barents issue that retires it
         entry: python3 -B .pre-commit-hooks/check_workarounds.py
         language: system
         types_or: [rust, markdown]

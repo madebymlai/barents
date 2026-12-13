@@ -21,7 +21,7 @@
 //! NAUTILUS_IB_RUN=1 NAUTILUS_IB_LIVE_ORDERS=1 cargo test --test live ib_gateway::net_liquidation -- --nocapture
 //! ```
 //!
-//! The test deletes the live node's Redis records (trader `HELIXTEST-043`) once the node has
+//! The test deletes the live node's Redis records (trader `BARENTSTEST-043`) once the node has
 //! stopped cleanly. The gateway container is left running for the next run. Client ids 40 to 45, 48
 //! and 49 are separate from `fill-catalog`'s 10 and `live`'s 1.
 
@@ -34,8 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{Args, FromArgMatches};
-use helix_trader::{
+use barents::{
     live::Live,
     option_series::{self, OptionProduct, OptionSeries, set_at},
     strategy::{
@@ -47,6 +46,7 @@ use helix_trader::{
         ib::{IbAccount, IbHistory},
     },
 };
+use clap::{Args, FromArgMatches};
 use ibapi::{
     Client,
     accounts::{
@@ -450,7 +450,7 @@ async fn live_runs_on_the_paper_gateway_and_stops_cleanly_on_sigint() {
 
     let staging = tempfile::tempdir().unwrap();
     let live = Live {
-        trader_id: TraderId::from("HELIXTEST-043"),
+        trader_id: TraderId::from("BARENTSTEST-043"),
         venues: crate::venues(&["--account", &account.to_string(), "--client-id", "43"]),
         logging: LoggerConfig::default(),
         catalog: catalog.path().to_path_buf(),
@@ -476,7 +476,7 @@ async fn live_runs_on_the_paper_gateway_and_stops_cleanly_on_sigint() {
     let interrupted = interrupt.is_finished();
     interrupt.abort();
 
-    common::cache::delete_trader("HELIXTEST-043").await;
+    common::cache::delete_trader("BARENTSTEST-043").await;
     ran.expect("the node stops within a minute of SIGINT")
         .unwrap();
     assert!(interrupted, "the node stopped before SIGINT");

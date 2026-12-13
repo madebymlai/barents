@@ -310,7 +310,7 @@ mod tests {
     #[rstest]
     fn a_trader_keeps_its_instance_id_across_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let trader_id = TraderId::from("HELIX-001");
+        let trader_id = TraderId::from("BARENTS-001");
         let first = recording(dir.path().join("staging"))
             .instance_id(trader_id)
             .unwrap();
@@ -324,8 +324,12 @@ mod tests {
     fn each_trader_has_its_own_instance_id() {
         let dir = tempfile::tempdir().unwrap();
         let recording = recording(dir.path().join("staging"));
-        let first = recording.instance_id(TraderId::from("HELIX-001")).unwrap();
-        let second = recording.instance_id(TraderId::from("HELIX-002")).unwrap();
+        let first = recording
+            .instance_id(TraderId::from("BARENTS-001"))
+            .unwrap();
+        let second = recording
+            .instance_id(TraderId::from("BARENTS-002"))
+            .unwrap();
         assert_ne!(first, second);
     }
 
@@ -333,12 +337,12 @@ mod tests {
     fn an_instance_id_file_without_an_instance_id_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let recording = recording(dir.path().join("staging"));
-        let trader_id = TraderId::from("HELIX-001");
+        let trader_id = TraderId::from("BARENTS-001");
         recording.instance_id(trader_id).unwrap();
         for entry in std::fs::read_dir(&recording.staging).unwrap() {
             std::fs::write(entry.unwrap().path(), "not an id").unwrap();
         }
         let err = format!("{:#}", recording.instance_id(trader_id).unwrap_err());
-        assert!(err.contains("HELIX-001"), "{err}");
+        assert!(err.contains("BARENTS-001"), "{err}");
     }
 }

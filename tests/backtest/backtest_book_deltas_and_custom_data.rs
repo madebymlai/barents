@@ -7,7 +7,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
         features::{CustomHandler, Feature, FeatureSet},

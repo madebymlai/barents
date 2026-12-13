@@ -13,7 +13,7 @@
 //! - On the flat quotes neither exit is reached, and each side closes at its limit across the
 //!   spread, losing 0.20 USD an ounce plus the commission on its two fills at 30 USD per million.
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
         handle::{Mode, SettledRows},

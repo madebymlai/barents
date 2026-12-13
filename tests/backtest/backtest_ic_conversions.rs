@@ -6,7 +6,7 @@
 
 use std::{cell::RefCell, path::Path, process::Command, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::{self, Commission, Outcome},
     strategy::{
         conversions::Conversions,
@@ -212,7 +212,7 @@ fn backtest_command(
         ),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

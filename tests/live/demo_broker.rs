@@ -7,8 +7,8 @@
 
 use std::ops::RangeInclusive;
 
+use barents::venues::{ic, pepperstone};
 use ctrader::CTraderConnection;
-use helix_trader::venues::{ic, pepperstone};
 use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
     types::Quantity,

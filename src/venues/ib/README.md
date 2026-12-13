@@ -21,7 +21,7 @@ Unsupported requests fail preflight during `fill-catalog` and receive no live wa
 
 History fills always run against the Docker paper gateway, even for live accounts (see [Account and gateway](#account-and-gateway)).
 
-Temporary: IB fills through the direct `IbHistory::fill` writer because Nautilus' IB data client answers even a complete window as a payload-only response (`history_event`), which the data engine's `update_catalog` does not write back. nautilus_trader#5472 is closed, but Nautilus has yet to send IB's answers as completed envelopes; helix-trader#4 removes `fill`, `data`, and `walk_back` once it does.
+Temporary: IB fills through the direct `IbHistory::fill` writer because Nautilus' IB data client answers even a complete window as a payload-only response (`history_event`), which the data engine's `update_catalog` does not write back. nautilus_trader#5472 is closed, but Nautilus has yet to send IB's answers as completed envelopes; barents#4 removes `fill`, `data`, and `walk_back` once it does.
 
 ### Bars
 
@@ -34,7 +34,7 @@ Temporary: IB fills through the direct `IbHistory::fill` writer because Nautilus
 
 Historical quotes and trades paginate backward in 1,000-tick requests (`page_back` in [`mod.rs`](mod.rs)), capped at one trading session per request, decoded with Nautilus' parsers.
 
-Helix does not call Nautilus' `request_ticks` because it silently drops page errors, stops early when a single second contains 1,000+ ticks, and loses truncated boundary seconds. Instead, `page_back` fails explicitly (naming instrument, window, and IB error) on any refusal, timeout, dropped `ibapi` frame, or saturated single second. An error-free empty page terminates paging cleanly.
+Barents does not call Nautilus' `request_ticks` because it silently drops page errors, stops early when a single second contains 1,000+ ticks, and loses truncated boundary seconds. Instead, `page_back` fails explicitly (naming instrument, window, and IB error) on any refusal, timeout, dropped `ibapi` frame, or saturated single second. An error-free empty page terminates paging cleanly.
 
 IB retains roughly three years of ticks stamped to 1-second resolution. Tick requests are unpaced (IB publishes no tick pacing table); if IB throttles a request, the error fails the fill.
 

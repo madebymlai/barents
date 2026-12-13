@@ -368,7 +368,7 @@ mod tests {
         strategy
             .core
             .register(
-                TraderId::from("HELIX-001"),
+                TraderId::from("BARENTS-001"),
                 clock.clone(),
                 cache.clone(),
                 portfolio,
@@ -483,7 +483,7 @@ mod tests {
         )));
         strategy
             .core
-            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock.clone(), cache, portfolio)
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 
@@ -541,7 +541,7 @@ mod tests {
         )));
         strategy
             .core
-            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock.clone(), cache, portfolio)
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 

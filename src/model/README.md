@@ -83,7 +83,7 @@ Indicators implementing `Feature::over_bracket` read the target's bracket width,
 
 Model features are not registered with Nautilus' strategy indicator registry; `Warmup` delivers their bars, ticks, books, and custom data directly ([Strategy warmup](../strategy/README.md#warmup)):
 
-- Temporary: Until Nautilus holds live ticks/bars for actor indicators (helix-trader#16) and merges warmup history across data types in time order (helix-trader#46), `Warmup` buffers live data until the last historical window finishes and replays it in arrival order with event-time deduplication. Wire callbacks with `model_data_hooks!`.
+- Temporary: Until Nautilus holds live ticks/bars for actor indicators (barents#16) and merges warmup history across data types in time order (barents#46), `Warmup` buffers live data until the last historical window finishes and replays it in arrival order with event-time deduplication. Wire callbacks with `model_data_hooks!`.
 - Because Nautilus' `Indicator` trait has no custom-data callback, features reading custom series must provide `Feature::custom_handler` (rejected at build otherwise). Use `LastValue` (`Declared<LastValueArgs<R>>` with an empty `[indicators.<name>]` table and a `ReadCustom` implementation `R`) to expose the latest value of a custom series.
 - Every custom series read by features is checked symmetrically against `[data].series` and included verbatim in the dataset fingerprint. Features never query the cache for custom data.
 
@@ -307,7 +307,7 @@ Primary margins and the meta margin filter sequentially. Set primary margins to 
 
 ### Scheduling
 
-Training runs exclusively via `helix-trader train` before backtesting (backtests never train):
+Training runs exclusively via `barents train` before backtesting (backtests never train):
 
 - `train --at t` builds and publishes the model set valid from `t`.
 - `train --from a --to b` (periodic strategies only) walks every grid timestamp in `[a, b)` matching a backtest over the same range (starting from the last grid time `<= a`). It pre-plans against the store, replays the missing dataset span once up to the latest unpublished retrain time (never past `b` and keeping unsettled tail days in memory), and streams each timestamp's fit. An upfront dataset replay error fails fast without publishing; a per-timestamp fitting failure logs and continues, exiting non-zero at the end listing all failures.

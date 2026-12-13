@@ -27,7 +27,7 @@ use std::{
 };
 
 use arrow::{array::TimestampNanosecondArray, record_batch::RecordBatch};
-use helix_trader::strategy::model_cross::ModelCrossConfig;
+use barents::strategy::model_cross::ModelCrossConfig;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::live::block_on_nautilus_with;
 use nautilus_persistence::backend::parquet::io::{
@@ -94,7 +94,7 @@ fn run(subcommand: &str, config: &Path, catalog: &Path, models: &Path, args: &[S
         status,
         stdout,
         stderr,
-    } = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    } = Command::new(env!("CARGO_BIN_EXE_barents"))
         .args([subcommand, "model_cross", "--config"])
         .arg(config)
         .arg("--catalog")

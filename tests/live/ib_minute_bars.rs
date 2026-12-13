@@ -21,12 +21,12 @@
 //! NAUTILUS_IB_RUN=1 cargo test --test live ib_minute_bars:: -- --nocapture
 //! ```
 //!
-//! The test deletes the node's Redis records (trader `HELIXTEST-046`) once the node has stopped.
+//! The test deletes the node's Redis records (trader `BARENTSTEST-046`) once the node has stopped.
 //! Client id 46 is for the node, 47 for filling the catalog.
 
 use std::{cell::RefCell, process::Command, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     catalog::fill_catalog,
     live::Live,
     rolls::ContinuousBars,
@@ -59,7 +59,7 @@ fn composite() -> BarType {
         std::env::var("NAUTILUS_IB_INSTRUMENT").unwrap_or_else(|_| "SXR8.IBIS".to_string());
     BarType::from(format!("{instrument}-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL").as_str())
 }
-const TRADER: &str = "HELIXTEST-046";
+const TRADER: &str = "BARENTSTEST-046";
 const WARMUP: SignedDuration = SignedDuration::from_hours(2);
 
 const CATALOG_BEHIND: SignedDuration = SignedDuration::from_mins(30);

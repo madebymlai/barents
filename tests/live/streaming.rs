@@ -35,7 +35,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     live::{self, Recording},
     model::{
@@ -82,26 +82,26 @@ const BUILT_BARS: &str = "AUD/USD.SIM-1-SECOND-LAST-INTERNAL";
 
 /// `BUILT_BARS` as the catalog stores them.
 const STORED_BARS: &str = "AUD/USD.SIM-1-SECOND-LAST-EXTERNAL";
-const TRADER_ID: &str = "HELIXTEST-301";
+const TRADER_ID: &str = "BARENTSTEST-301";
 const TICK: Duration = Duration::from_millis(20);
 
 /// The child's catalog and staging directory, set only in the child.
-const ROOT: &str = "HELIX_STREAMING_ROOT";
+const ROOT: &str = "BARENTS_STREAMING_ROOT";
 
 /// The child's promotion interval in milliseconds.
-const PROMOTION_MS: &str = "HELIX_STREAMING_PROMOTION_MS";
+const PROMOTION_MS: &str = "BARENTS_STREAMING_PROMOTION_MS";
 
-const FIRST_SEQ: &str = "HELIX_STREAMING_FIRST_SEQ";
+const FIRST_SEQ: &str = "BARENTS_STREAMING_FIRST_SEQ";
 
 /// When set, the child writes a venue's answer back over what the catalog lacks before its node
 /// runs, as a warmup does.
-const WRITE_BACK: &str = "HELIX_STREAMING_WRITE_BACK";
+const WRITE_BACK: &str = "BARENTS_STREAMING_WRITE_BACK";
 
-const DATASET_SPAN: &str = "HELIX_STREAMING_DATASET_SPAN";
+const DATASET_SPAN: &str = "BARENTS_STREAMING_DATASET_SPAN";
 
 /// When set, the child's stub sends its third tick at the second's `ts_init`, once the file this
 /// names exists, and ticks as usual after it.
-const REPEAT: &str = "HELIX_STREAMING_REPEAT";
+const REPEAT: &str = "BARENTS_STREAMING_REPEAT";
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -585,7 +585,7 @@ const EMA_CONFIG: &str = r#"
 fn backtest(root: &Path, start: Timestamp, end: Timestamp) -> Output {
     let config = root.join("ema.toml");
     std::fs::write(&config, EMA_CONFIG).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    Command::new(env!("CARGO_BIN_EXE_barents"))
         .args(["backtest", "ema", "--config"])
         .arg(&config)
         .arg("--catalog")

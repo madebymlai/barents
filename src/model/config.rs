@@ -1255,7 +1255,7 @@ mod tests {
         assert_eq!(dataset.commission, expected);
     }
 
-    /// Nautilus refuses a negative amount per order or quantity as it builds the fee model. Helix
+    /// Nautilus refuses a negative amount per order or quantity as it builds the fee model. Barents
     /// refuses a negative rate.
     #[rstest]
     #[case::per_order(r#"per_order = "-3 USD""#, "greater than or equal to zero")]

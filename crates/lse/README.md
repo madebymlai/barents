@@ -215,7 +215,7 @@ Protocol parsing and symbol logic live in `src`; public client/factory integrati
 
 ### Captured and documented-only
 
-Where Helix lacks a plan key or market hours prevented live capture, mock fixtures derive from LSE's pinned documentation rather than live captures:
+Where Barents lacks a plan key or market hours prevented live capture, mock fixtures derive from LSE's pinned documentation rather than live captures:
 
 - CME L2/L3 (history and live; CME Lite+ refusal is captured).
 - Nasdaq TotalView (all data; `403`/`401` refusals are captured).

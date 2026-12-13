@@ -6,7 +6,7 @@
 
 use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         config::{Margin, ModelConfig, NetR},
         dataset::DatasetRow,

@@ -20,7 +20,7 @@
 
 use std::{path::PathBuf, process::Command, time::Duration};
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{requirements::DataRequirements, warmup::Warmup},
     venues::ib::IbAccount,
@@ -50,9 +50,9 @@ use crate::common::cache::delete_trader;
 const CLIENT_ID: i32 = 44;
 const INSTRUMENT: &str = "EXS1.IBIS";
 const SYMBOL: &str = "EXS1";
-const PHASE: &str = "HELIX_RESTART_PHASE";
-const STATE: &str = "HELIX_RESTART_STATE";
-const TRADER: &str = "HELIX_RESTART_TRADER";
+const PHASE: &str = "BARENTS_RESTART_PHASE";
+const STATE: &str = "BARENTS_RESTART_STATE";
+const TRADER: &str = "BARENTS_RESTART_TRADER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Step {
@@ -139,7 +139,7 @@ async fn phase() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_position_comes_back_from_the_cache_after_a_restart() {
     let Some(account) = opted_in() else { return };
-    let run = Run::new("HELIXTEST-044");
+    let run = Run::new("BARENTSTEST-044");
     run.phase(Step::Open);
     run.phase(Step::Restart);
     assert_flat(&account).await;
@@ -150,7 +150,7 @@ async fn an_open_position_comes_back_from_the_cache_after_a_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_position_closed_while_the_node_was_down() {
     let Some(account) = opted_in() else { return };
-    let run = Run::new("HELIXTEST-045");
+    let run = Run::new("BARENTSTEST-045");
     run.phase(Step::Open);
     sell_at_market(&account, 2.0).await;
     run.phase(Step::Observe);
@@ -168,7 +168,7 @@ async fn a_position_closed_while_the_node_was_down() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_in_flight_when_the_node_died_that_ib_took() {
     let Some(account) = opted_in() else { return };
-    let run = Run::new("HELIXTEST-046");
+    let run = Run::new("BARENTSTEST-046");
     run.crash(true);
     run.phase(Step::Observe);
 
@@ -187,7 +187,7 @@ async fn an_order_in_flight_when_the_node_died_that_ib_took() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_in_flight_when_the_node_died_that_ib_rejected() {
     let Some(account) = opted_in() else { return };
-    let run = Run::new("HELIXTEST-047");
+    let run = Run::new("BARENTSTEST-047");
     run.crash(false);
     run.phase(Step::Observe);
 

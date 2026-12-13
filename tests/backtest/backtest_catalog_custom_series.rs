@@ -1,4 +1,4 @@
-//! Tests custom data written into the catalog from outside helix, of a type no row in the routing
+//! Tests custom data written into the catalog from outside barents, of a type no row in the routing
 //! table routes. The data is gold's `Imbalance`s (`common::xcec`), stored by hand under
 //! `GOLD-IMBALANCE`, which keys no instrument, beside IC's gold (`common::ic`). The backtest
 //! replays the series by data type, each point at its time. It replays them to a strategy
@@ -7,7 +7,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::features::FeatureSet,
     strategy::{
@@ -52,7 +52,7 @@ impl Part for Reader {
     }
 }
 
-/// Returns the custom series, loaded after registering helix's custom data types and the tests'
+/// Returns the custom series, loaded after registering barents' custom data types and the tests'
 /// `Imbalance`, as the process does at its start.
 fn declared() -> CustomSeries {
     venues::register_custom_data();

@@ -4,7 +4,7 @@
 //! close at 4011.90. IC's commission is 30 USD per million of each fill's value. The report shows
 //! the spread paid.
 
-use helix_trader::backtest::report;
+use barents::backtest::report;
 use jiff::Timestamp;
 use nautilus_model::{
     data::BarType,

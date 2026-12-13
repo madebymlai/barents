@@ -4,7 +4,7 @@
 //! the roll), so the spread is 49.00. The bars are 30-minute LAST bars over a run from 23:00 to
 //! 01:00.
 
-use helix_trader::backtest::{Backtest, Commission};
+use barents::backtest::{Backtest, Commission};
 use jiff::Timestamp;
 use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_model::{

@@ -89,7 +89,7 @@ impl Account {
         .context("building the OKX HTTP client")?;
 
         // Temporary: the adapter does not read the leverage, so we read it through OKX's bare API,
-        // until Nautilus' OKX client reads it: helix-trader#21.
+        // until Nautilus' OKX client reads it: barents#21.
         let mut headers = HashMap::new();
         if exec.environment == OKXEnvironment::Demo {
             headers.insert("x-simulated-trading".to_string(), "1".to_string());

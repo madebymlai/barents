@@ -23,7 +23,7 @@
 //!
 //! Both `uniqueness` and `gram_meat_and_neff` run over one sweep of the positive-duration spans'
 //! endpoints in time order (`Spans::sweep`), `O(n log n)` with the sort. Nautilus has no sample
-//! weighting or overlap of spans; this is helix's own.
+//! weighting or overlap of spans; this is barents' own.
 
 use std::fmt::Display;
 

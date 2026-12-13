@@ -1,4 +1,4 @@
-# Helix Trader 0.4.0
+# Barents 0.4.0
 
 Released on TBD (UTC).
 
@@ -9,11 +9,12 @@ Released on TBD (UTC).
 - Added `Feature::on_roll` and `EventFilter::on_roll` default hooks so multi-root indicators can reset only the rolling root while preserving history
 - Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
 - Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
-- Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which helix's routing table and LSE's client take CME Globex contracts under
+- Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which barents' routing table and LSE's client take CME Globex contracts under
 - Added index CFD support (`AssetClass::Index`, `base_currency: None`) to `ctrader` for cash and forward indices, refusing spread-betting and test symbols
 
 ### Breaking Changes
 
+- Renamed package, crate, binary, Redis resources and default trader ID from `helix-trader` to `barents` (`BARENTS-001`, `barents-redis`); update invocations
 - Removed `PlainStrategy`, `ModelStrategy`, `ModelPart` and `Visitor::{plain,model}`; implement `Runnable`, `Part::features` and `Visitor::visit`
 - Changed `Mode::Backtest` and `Mode::Dataset` to take `deciding_from: Timestamp`; pass the replay's decision start
 - Changed CME Group contracts' venue from `GLBX` to their exchange's MIC (`GC.XCEC`); rewrite or refill the catalog's CME data, rebuild datasets and models
@@ -51,12 +52,12 @@ Released on TBD (UTC).
 - Changed the root README to fold the workflow commands into Quick start using the `model_ema` example
 - Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
-- Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
+- Changed the README header to the Barents mark and added the 1611 Arctic chart plate, removing `docs/assets/banner-backup.svg`
 - Changed the documented reasons IB keeps its own catalog writer, after Nautilus' changes in `c09af0cc`
 - Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
 - Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references
-- Removed the backtest guide's advice to seed strategy randomness, which no option of helix acts on
+- Removed the backtest guide's advice to seed strategy randomness, which no option of barents acts on
 
 ---
 
