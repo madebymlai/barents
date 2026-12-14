@@ -398,7 +398,7 @@ fn the_binary_refuses_an_option_series_it_cannot_read_naming_its_entry(
     assert!(!dir.path().join("catalog").exists());
 }
 
-/// The option flow's config (`config/model_option_flow.toml`), reading gold's options of `products`.
+/// The option flow's config (`config/model_options.toml`), reading gold's options of `products`.
 fn option_flow_reading(products: &str) -> String {
     format!(
         r#"
@@ -492,7 +492,7 @@ fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_un
         .current_dir(dir.path())
         .args([
             "train",
-            "model_option_flow",
+            "model_options",
             "--config",
             "flow.toml",
             "--at",

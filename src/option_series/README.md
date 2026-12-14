@@ -1,6 +1,6 @@
 # Option series
 
-An option series tracks all calls and puts of configured option products on an underlying across its nearest expiries. Strategies declare option series in `[data].series` (`OptionSeries`; see [`config/model_option_flow.toml`](../../config/model_option_flow.toml)). A deterministic set rule selects active contracts over time, and `Rotator` notifies the strategy whenever the active set changes.
+An option series tracks all calls and puts of configured option products on an underlying across its nearest expiries. Strategies declare option series in `[data].series` (`OptionSeries`; see [`config/model_options.toml`](../../config/model_options.toml)). A deterministic set rule selects active contracts over time, and `Rotator` notifies the strategy whenever the active set changes.
 
 This module is venue-agnostic; contract naming and capabilities come from `OPTION_ROWS` in the [routing table](../venues/mod.rs).
 

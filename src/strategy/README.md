@@ -7,7 +7,7 @@ The [example strategies](examples/README.md) demonstrate API mechanics only; rea
 - **Plain strategy**: [`examples/ema/`](examples/ema/) and [`config/ema.toml`](../../config/ema.toml).
 - **Model strategy**: [`examples/model_ema/`](examples/model_ema/) and [`config/model_ema.toml`](../../config/model_ema.toml).
 - **Model with event filter**: [`examples/model_cross/`](examples/model_cross/) and [`config/model_cross.toml`](../../config/model_cross.toml).
-- **Model with option series**: [`examples/model_option_flow/`](examples/model_option_flow/) and [`config/model_option_flow.toml`](../../config/model_option_flow.toml).
+- **Model with option series**: [`examples/model_options/`](examples/model_options/) and [`config/model_options.toml`](../../config/model_options.toml).
 
 ## Authoring
 

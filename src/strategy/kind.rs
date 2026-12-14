@@ -66,7 +66,7 @@ mod tests {
     #[case::ema(StrategyName::Ema, false)]
     #[case::model_ema(StrategyName::ModelEma, true)]
     #[case::model_cross(StrategyName::ModelCross, true)]
-    #[case::model_option_flow(StrategyName::ModelOptionFlow, true)]
+    #[case::model_options(StrategyName::ModelOptions, true)]
     fn strategy_name_visits_each_runnable_strategy(
         #[case] strategy: StrategyName,
         #[case] takes_model: bool,

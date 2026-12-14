@@ -18,32 +18,32 @@
 # strategy_id = "MODEL_EMA-001"
 
 [data]
-# The series read (all stored in the catalog): hourly bars of the mid,
-# built by Nautilus from the quotes, of each instrument; each gives the
-# model its two averages. A model strategy lists the series its features
-# or its target's ATR read, and no other, or no run starts.
+# The series read: hourly LAST bars built by Nautilus from IB's 1-minute
+# external TRADES bars (stored in the catalog), each giving the model its
+# two averages. LAST bars carry no quoted spread in backtests or dataset
+# builds. A model strategy lists the series its features or its target's
+# ATR read, and no other, or no run starts.
 series = [
-  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-  { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+  { data = "bars", instrument_id = "GLD.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
+  { data = "bars", instrument_id = "SPY.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
 ]
 # How far back a live node's warmup request goes at start, and a dataset
 # build's lead-in, in calendar time: it counts no bars, so it must cover the
-# bars a weekend or holiday closure leaves out. 14 days hold about 230 of
-# gold's hourly bars (23 hours a day, 5 days a week), 7.7 times the slow
-# average's 30 and still over 5 times across a holiday weekend, so the
-# averages and the target's ATR forget where a replay started. It costs a
-# live start 14 days of each series' history, 15 requests of 23 hours, and
-# each dataset build 14 days of replay before its first missing day.
-warmup = "336h"
+# bars a weekend or holiday closure leaves out. 21 days hold 15 weekdays
+# (~240 full-session hourly bars on NYSE Arca's 16-hour session, or ~95
+# regular-hours bars), so the 30-bar slow average and 14-bar ATR forget
+# where a replay started even across a holiday weekend.
+warmup = "504h"
 
 # The model's two averages of each bars series' closes, each a Nautilus
 # ExponentialMovingAverage by its constructor's arguments, as the EMA
 # crossover's: `period` in bars, and optionally `price_type`, the price it
 # reads of quotes (LAST by default; bars give their close). Each feature is
-# named after its bars and its table, XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL:fast
-# and so on (after its table alone, `fast`, if one bars series is read).
-# The arguments key the dataset and the models by value: another period
-# rebuilds them, the same one written otherwise does not.
+# named after its bars and its table,
+# GLD.ARCX-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL:fast and so on (after its
+# table alone, `fast`, if one bars series is read). The arguments key the
+# dataset and the models by value: another period rebuilds them, the same
+# one written otherwise does not.
 [indicators.fast]
 period = 10
 
@@ -53,7 +53,7 @@ period = 30
 [trade]
 # The one instrument traded, whose target the model learns, by its id
 # alone: a model's trades are sized at a stake of the risk.
-instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+instruments = [{ instrument_id = "GLD.ARCX" }]
 # The fraction of equity a trade sent at the config's stake risks over its
 # one R (see config/ema.toml): each decision's trade is sent at it, of the
 # account's equity. It is the reference stake too, of the dataset balance
@@ -81,15 +81,15 @@ retrain = "168h"
 # The commission and balance its dataset runs are made at: their targets are
 # net of the commission, in the traded instrument's P&L currency, and sized
 # at [trade] risk of the balance, in that currency or one [trade]
-# conversions reaches it from, converted at each decision's rate. They key the model store, so train, a
-# backtest and live all read the one store of this config,
-# whatever a backtest's own --commission and --balance: changing either
-# retrains the model. IC's Raw account charges 30 USD per million a side.
-# Gold trades in whole ounces, so the reference stake of 500 USD covers a
-# one R up to 500 USD an ounce: a smaller stake rounds a volatile hour's size
-# to none, which fails the build. The commission is a rate, so a row's R is
-# the same at any size within the quote's.
-dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+# conversions reaches it from, converted at each decision's rate. They key
+# the model store, so train, a backtest and live all read the one store of
+# this config, whatever a backtest's own --commission and --balance:
+# changing either retrains the model. IB's Fixed US ETF schedule charges
+# 0.005 USD per share a side (backtests omit IB's 1 USD order minimum).
+# GLD trades in whole shares, so the reference stake of 500 USD covers a
+# one R up to 500 USD a share: a smaller stake rounds a volatile hour's
+# size to none, which fails the build.
+dataset = { commission = { per_quantity = "0.005 USD" }, balance = "100000 USD" }
 
 # The primary level of models, which decides first. Its label is what it
 # learns, with the rule it decides by: each side's net R, and a margin per
@@ -100,17 +100,18 @@ dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 # and the other keys of this table, would take or leave each side picked.
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
-# Fitted on the last 30 days, and calibrated out of fold over them: each of
+# Fitted on the last 60 days, and calibrated out of fold over them: each of
 # 5 folds of the window's decisions is predicted by models fitted on the
 # others.
-window = "720h"
+window = "1440h"
 # A train fails, publishing nothing, if a fold's models are fitted on fewer
 # than 100 independent horizons: a fold's are fitted on four fifths of the
-# window, 24 days of which 16 are weekdays at the fewest, 368 hourly
-# decisions of gold's 23 hours a day (disjoint at the 45-minute limit).
+# window, 48 days of which 34 are weekdays at the fewest, at least 204
+# hourly decisions on regular hours alone (and ~544 across NYSE Arca's
+# 16-hour full session, disjoint at the 45-minute limit).
 min_horizons = 100
 # LightGBM, its trees of up to 31 leaves weighing at least 20.0 horizons
 # (and the default 20 raw rows) over 100 rounds at a rate of 0.1: a fold's
-# 368 hourly horizons at the fewest are too few for the learner's default
-# min_sum_hessian_in_leaf of 200.0 to split.
+# horizons are too few for the learner's default min_sum_hessian_in_leaf of
+# 200.0 to split.
 learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_sum_hessian_in_leaf = 20.0 }

@@ -40,7 +40,7 @@ Live sessions validate feeds, instruments, and account configuration before conn
 
 ### Build and run
 
-Barents ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IC Markets setup](src/venues/ic/README.md), create `.env` from [.env.example](.env.example), and build the binary:
+Barents ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IB setup](src/venues/ib/README.md), create `.env` from [.env.example](.env.example), and build the binary:
 
 ```sh
 cargo build --release
@@ -55,12 +55,12 @@ target/release/barents fill-catalog model_ema \
 
 # 2. (Model strategies) Build datasets and publish walk-forward models
 target/release/barents train model_ema \
-  --config config/model_ema.toml --from 2026-03-01 --to 2026-10-01
+  --config config/model_ema.toml --from 2026-04-01 --to 2026-10-01
 
 # 3. Replay out of sample with explicit fees, balance, and optional latency
 target/release/barents backtest model_ema \
-  --config config/model_ema.toml --start 2026-03-01 --end 2026-10-01 \
-  --commission-rate 0.00003 --balance "100000 USD"
+  --config config/model_ema.toml --start 2026-04-01 --end 2026-10-01 \
+  --commission-per-quantity "0.005 USD" --balance "100000 USD"
 
 # 4. Run paper/demo or live with warmup, reconciliation, recording, and retrains
 target/release/barents live model_ema --config config/model_ema.toml
@@ -83,7 +83,7 @@ Lint with `cargo clippy --all-targets --all-features` (`--all-features` is for l
 Real-venue live tests are gated by environment variables (`NAUTILUS_IB_RUN=1`, `NAUTILUS_OKX_RUN=1`, `NAUTILUS_CTRADER_RUN=ic` or `pepperstone`, `NAUTILUS_LSE_RUN=1`). They can place orders or rotate live OAuth tokens, so read [Live](src/live/README.md) and the venue guide first. Run one live test module per process ([Testing](docs/testing.md)):
 
 ```sh
-NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture
+NAUTILUS_IB_RUN=1 cargo test --test live ib_gateway:: -- --nocapture
 ```
 
 ## Documentation

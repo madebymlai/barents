@@ -48,21 +48,21 @@ use crate::{
     },
 };
 
-/// The config of the `model_option_flow` strategy.
+/// The config of the `model_options` strategy.
 ///
-/// Its part, `ModelOptionFlowParams`, has no fields of its own.
-pub type ModelOptionFlowConfig = StandardConfig<ModelOptionFlowParams>;
+/// Its part, `ModelOptionsParams`, has no fields of its own.
+pub type ModelOptionsConfig = StandardConfig<ModelOptionsParams>;
 
-/// The part of the `model_option_flow` config.
+/// The part of the `model_options` config.
 ///
 /// It trades the one instrument of `[trade]` on a model. Its features are the option flow of
 /// `[indicators.flow]` on each option series of `[data]`, whose underlying's price comes from the
 /// futures the series reads beside its members.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelOptionFlowParams {}
+pub struct ModelOptionsParams {}
 
-impl Part for ModelOptionFlowParams {
+impl Part for ModelOptionsParams {
     const INSTRUMENTS: usize = 1;
     const INDICATORS: &'static [&'static dyn Declaration] = &[&features::FLOW];
     const TAKES_MODEL: bool = true;
@@ -73,7 +73,7 @@ impl Part for ModelOptionFlowParams {
     /// a backtest as in live.
     fn default_base() -> StrategyConfig {
         StrategyConfig {
-            strategy_id: Some(StrategyId::from("MODEL_OPTION_FLOW-001")),
+            strategy_id: Some(StrategyId::from("MODEL_OPTIONS-001")),
             ..Default::default()
         }
     }
@@ -84,30 +84,30 @@ impl Part for ModelOptionFlowParams {
     ///
     /// Returns an error if `data.series` lists no option series, or not the trades of the
     /// underlying of one (`features::features`). The error is reported under that field.
-    fn features(config: &ModelOptionFlowConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
+    fn features(config: &ModelOptionsConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
         features::features(config)
             .map(Some)
             .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
     }
 
     /// Returns what the features and the target's ATR read (`model::reads`).
-    fn reads(config: &ModelOptionFlowConfig) -> ConfigResult<Vec<Series>> {
+    fn reads(config: &ModelOptionsConfig) -> ConfigResult<Vec<Series>> {
         model::reads(config)
     }
 }
 
 #[derive(Debug)]
-pub struct ModelOptionFlow {
+pub struct ModelOptions {
     core: StrategyCore,
     model: Rc<ModelHandle>,
     stake: Stake,
     rates: Rates,
 }
 
-impl Runnable for ModelOptionFlow {
-    type Params = ModelOptionFlowParams;
+impl Runnable for ModelOptions {
+    type Params = ModelOptionsParams;
 
-    fn new(config: ModelOptionFlowConfig, mode: Mode) -> anyhow::Result<Self> {
+    fn new(config: ModelOptionsConfig, mode: Mode) -> anyhow::Result<Self> {
         let model = ModelHandle::from_config(&config, &mode)?;
         Ok(Self {
             core: StrategyCore::new_checked(config.base.clone())?,
@@ -124,10 +124,10 @@ impl Runnable for ModelOptionFlow {
 
 /// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.visit::<ModelOptionFlow>()
+    visitor.visit::<ModelOptions>()
 }
 
-nautilus_strategy!(ModelOptionFlow, {
+nautilus_strategy!(ModelOptions, {
     /// The instruments the config claims, which the live node registers.
     fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
         self.config().external_order_instrument_ids.clone()
@@ -150,7 +150,7 @@ nautilus_strategy!(ModelOptionFlow, {
     }
 });
 
-impl DataActor for ModelOptionFlow {
+impl DataActor for ModelOptions {
     /// Starts the model handle. The handle starts the warmup and, live, subscribes.
     fn on_start(&mut self) -> anyhow::Result<()> {
         orders::arm_open_trades(self)?;
@@ -189,20 +189,18 @@ mod tests {
 
     #[rstest]
     fn the_example_config_loads() {
-        ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
-            .unwrap();
+        ModelOptionsConfig::load(include_str!("../../../../config/model_options.toml")).unwrap();
     }
 
     /// Without `[base]`, only the strategy id is set.
     #[rstest]
     fn defaults_its_base_to_its_strategy_id_alone() {
-        let base =
-            ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
-                .unwrap()
-                .base;
+        let base = ModelOptionsConfig::load(include_str!("../../../../config/model_options.toml"))
+            .unwrap()
+            .base;
         assert_eq!(
             base.strategy_id,
-            Some(StrategyId::from("MODEL_OPTION_FLOW-001"))
+            Some(StrategyId::from("MODEL_OPTIONS-001"))
         );
         assert_eq!(base.order_id_tag, None);
         assert_eq!(base.oms_type, None);
@@ -235,14 +233,14 @@ mod tests {
             },
         };
         let config =
-            ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
+            ModelOptionsConfig::load(include_str!("../../../../config/model_options.toml"))
                 .unwrap();
 
-        let strategy = ModelOptionFlow::new(config, mode).unwrap();
+        let strategy = ModelOptions::new(config, mode).unwrap();
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
-            Some(vec![InstrumentId::from("XAUUSD.ICMARKETS")])
+            Some(vec![InstrumentId::from("GLD.ARCX")])
         );
         strategy.warmup().cache_config().unwrap();
     }

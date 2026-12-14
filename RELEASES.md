@@ -14,6 +14,9 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Renamed example strategy `model_option_flow` to `model_options` (`ModelOptions`, `MODEL_OPTIONS-001`, `config/model_options.toml`); update invocations
+- Changed example configs from IC Markets to IB (`GLD.ARCX`, `SPY.ARCX` on 1m `LAST` bars) and updated quick start; refill catalogs and retrain
+- Changed `EmaCross` to skip crosses while a position or order is open on the traded instrument; remove overlap expectations on hedging venues
 - Renamed package, crate, binary, Redis resources and default trader ID from `helix-trader` to `barents` (`BARENTS-001`, `barents-redis`); update invocations
 - Removed `PlainStrategy`, `ModelStrategy`, `ModelPart` and `Visitor::{plain,model}`; implement `Runnable`, `Part::features` and `Visitor::visit`
 - Changed `Mode::Backtest` and `Mode::Dataset` to take `deciding_from: Timestamp`; pass the replay's decision start
@@ -26,6 +29,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `model::decide` freshness to count cached bars of the traded instrument when no feature or tick series updates it
 - Fixed Databento definition requests during catalog fills to align to UTC midnight with a five-weekday lookback within each dataset's range
 - Fixed `ctrader` and `lse` clients to verify live session readiness on `connect`, roll back partial starts and wait for recovering sessions
 - Fixed dataset replays (`Mode::Dataset`) to suppress target brackets before `deciding_from` via `Warmup::backtest`
