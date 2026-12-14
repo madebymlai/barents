@@ -2,6 +2,9 @@
 
 Released on 2026-12-14 (UTC).
 
+> [!IMPORTANT]
+> Helix Trader has been renamed to **Barents** in this release. The package, crate, CLI binary, Redis resources, and default trader ID are now `barents`, `barents-redis`, and `BARENTS-001` (see **Breaking Changes** below).
+
 ### Enhancements
 
 - Added `ZN.XCBT`, `6E.XCME` and `6J.XCME` to the futures roll calendar with the `third-wednesday-of-delivery-month` IMM rule
