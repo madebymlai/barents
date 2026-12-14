@@ -134,9 +134,11 @@ fn run(catalog: &tempfile::TempDir, ticks: Vec<TickSeries>, custom: Vec<CustomSe
         got: Rc::clone(&got),
     };
     let backtest = Backtest {
-        bar_types: vec![],
-        ticks,
-        custom,
+        requirements: DataRequirements {
+            ticks,
+            custom,
+            ..Default::default()
+        },
         ..ic::backtest(catalog)
     };
     backtest.run(probe).unwrap();
@@ -225,9 +227,11 @@ fn a_feature_of_the_last_imbalance_reads_each_replayed_imbalance() {
         read: Rc::clone(&read),
     };
     let backtest = Backtest {
-        bar_types: vec![],
-        ticks: vec![tick(NautilusDataType::QuoteTick, ic::INSTRUMENT_ID)],
-        custom: vec![imbalances()],
+        requirements: DataRequirements {
+            ticks: vec![tick(NautilusDataType::QuoteTick, ic::INSTRUMENT_ID)],
+            custom: vec![imbalances()],
+            ..Default::default()
+        },
         ..ic::backtest(&catalog)
     };
 
@@ -332,8 +336,7 @@ fn a_feature_on_custom_data_and_quotes_gets_both_replayed_in_time_order() {
         },
     );
     let backtest = Backtest {
-        ticks: requirements.ticks.clone(),
-        custom: requirements.custom,
+        requirements,
         ..dataset::backtest(catalog.path(), ic::at("09:00:00"), ic::at("12:00:00"))
     };
 

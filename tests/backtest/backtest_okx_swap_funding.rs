@@ -13,7 +13,10 @@
 
 use std::path::Path;
 
-use barents::backtest::{Backtest, Commission};
+use barents::{
+    backtest::{Backtest, Commission},
+    strategy::requirements::DataRequirements,
+};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_core::UnixNanos;
@@ -130,12 +133,12 @@ fn catalog(dir: &Path, bars_to: &str, funding_to: &str) {
 fn backtest(dir: &Path, end: &str) -> Backtest {
     Backtest {
         catalog: dir.to_path_buf(),
-        bar_types: vec![BarType::from(HOUR_BARS)],
-        options: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(HOUR_BARS)],
+            ..Default::default()
+        },
         start: at("06:30"),
         end: at(end),
-        ticks: vec![],
-        custom: vec![],
         commission: Commission::Rate(Decimal::ZERO),
         latency: None,
         pairs: vec![],

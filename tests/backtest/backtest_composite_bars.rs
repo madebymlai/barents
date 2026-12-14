@@ -123,7 +123,7 @@ fn hour_bars_built_from_stored_minute_bars_have_the_prices_of_their_minutes() {
 
     let (recorder, record) = Recorder::new(BarType::from(COMPOSITE));
     let mut backtest = common::backtest(dir.path(), at("10:30"), at("15:01"), "0 EUR");
-    backtest.bar_types = bar_types.to_vec();
+    backtest.requirements.bar_types = bar_types.to_vec();
     backtest.run(recorder).unwrap();
 
     let record = record.borrow();
@@ -189,7 +189,7 @@ fn a_decision_on_hour_bars_reads_the_bar_closing_on_its_grid() {
             deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
-    backtest.bar_types = requirements.bar_types;
+    backtest.requirements.bar_types = requirements.bar_types;
 
     backtest.run_dataset(probe).unwrap();
 

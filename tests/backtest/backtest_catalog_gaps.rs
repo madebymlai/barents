@@ -113,7 +113,7 @@ fn a_dataset_build_replays_through_a_sliver_between_promoted_files() {
         .unwrap();
 
     let built = dataset
-        .build(day, day, |from, to| dataset::replay(&dir, from, to))
+        .build(day, day, |span| dataset::replay(&dir, span))
         .unwrap();
 
     assert_eq!(built, [day]);

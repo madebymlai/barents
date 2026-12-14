@@ -203,11 +203,10 @@ fn store_depth(catalog: &tempfile::TempDir) {
 }
 
 fn positions(catalog: &tempfile::TempDir, config: &StandardConfig<Reader>, reads: Reads) -> usize {
-    let requirements = config.data_requirements();
+    let mut requirements = config.data_requirements();
+    requirements.warmup = jiff::SignedDuration::ZERO;
     let backtest = Backtest {
-        bar_types: requirements.bar_types,
-        ticks: requirements.ticks,
-        custom: requirements.custom,
+        requirements,
         ..ic::backtest(catalog)
     };
     let bought = Rc::new(RefCell::new(false));

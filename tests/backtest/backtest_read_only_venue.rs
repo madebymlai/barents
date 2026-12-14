@@ -129,7 +129,7 @@ impl DataActor for GoldReader {
 fn run(catalog: &tempfile::TempDir, reads_lse: bool) -> (BacktestResult, usize) {
     let mut backtest = ic::backtest(catalog);
     if reads_lse {
-        backtest.ticks = gold_trades().ticks;
+        backtest.requirements.ticks = gold_trades().ticks;
     }
 
     std::thread::spawn(move || {

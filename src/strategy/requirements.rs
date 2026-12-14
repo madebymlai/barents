@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// What a strategy needs from data, stated by its config.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataRequirements {
     /// The bar types read and warmed up on.
     ///
@@ -53,10 +53,10 @@ pub struct DataRequirements {
     ///
     /// A catalog fill fills each contract of a series over the slices it is in the set
     /// (`option_slices`, `venues::fill_history`), and a backtest and a dataset run replay it over
-    /// them (`backtest::Backtest::options`). A live run asks for their definitions at its start
-    /// and streams each contract as it joins the set (`option_series::Rotator::live`).
+    /// them (`backtest::Backtest::requirements`). A live run asks for their definitions at its
+    /// start and streams each contract as it joins the set (`option_series::Rotator::live`).
     pub options: Vec<OptionSeries>,
-    /// How far back before a live start the warmup history starts. A backtest requests none.
+    /// How far back before a live or backtest start warmup history starts.
     pub warmup: SignedDuration,
 }
 

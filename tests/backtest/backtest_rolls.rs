@@ -16,7 +16,7 @@ use barents::{
     model::features::FeatureSet,
     rolls::{Roller, Transition},
     strategy::{
-        requirements::{CustomSeries, TickSeries},
+        requirements::{CustomSeries, DataRequirements, TickSeries},
         subscriptions::Subscriptions,
         warmup::CustomIndicator,
     },
@@ -216,10 +216,10 @@ fn rolled(ticks: Vec<TickSeries>) -> Subscribe {
 fn backtest(catalog: &tempfile::TempDir, ticks: Vec<TickSeries>) -> Backtest {
     Backtest {
         catalog: catalog.path().to_path_buf(),
-        bar_types: vec![],
-        ticks,
-        custom: vec![],
-        options: vec![],
+        requirements: DataRequirements {
+            ticks,
+            ..Default::default()
+        },
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),
@@ -512,10 +512,8 @@ fn the_subscriptions_roll_book_deltas_and_custom_data_keyed_by_the_contract() {
         &["thu 23:37:00", "00:17:00"],
     );
 
-    let backtest = Backtest {
-        custom: vec![imbalance_series(PRE), imbalance_series(POST)],
-        ..backtest(&catalog, vec![deltas(PRE), deltas(POST)])
-    };
+    let mut backtest = backtest(&catalog, vec![deltas(PRE), deltas(POST)]);
+    backtest.requirements.custom = vec![imbalance_series(PRE), imbalance_series(POST)];
     let custom = vec![imbalance_series(ROOT)];
     let roller = Roller::replayed(vec![InstrumentId::from(ROOT)])
         .custom_roots(custom.iter().filter_map(CustomSeries::root));
@@ -558,10 +556,9 @@ fn store_both_contracts_imbalances(dir: &Path) {
 }
 
 fn backtest_of(catalog: &tempfile::TempDir, custom: Vec<CustomSeries>) -> Backtest {
-    Backtest {
-        custom,
-        ..backtest(catalog, ticks(ROOT))
-    }
+    let mut backtest = backtest(catalog, ticks(ROOT));
+    backtest.requirements.custom = custom;
+    backtest
 }
 
 #[rstest]

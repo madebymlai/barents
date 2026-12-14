@@ -1149,8 +1149,7 @@ mod calibrated {
         let (mut calibrations, mut failed) = (vec![], 0);
 
         for at in training.retrain_times(from, to).unwrap() {
-            let trained =
-                training.train_at(at, |_, _| anyhow::bail!("the dataset holds every day"));
+            let trained = training.train_at(at, |_| anyhow::bail!("the dataset holds every day"));
 
             if let train::Outcome::Failed(failure) = &trained.outcome {
                 assert_ne!(stream.meta, Meta::None, "{at}: {trained:?}");
@@ -3144,7 +3143,7 @@ Meta model scores, out of sample, over the span
         let trained = bp
             .training(&catalog, &models)
             .unwrap()
-            .train_at(train_at, |_, _| anyhow::bail!("no replay"));
+            .train_at(train_at, |_| anyhow::bail!("no replay"));
         assert!(
             matches!(trained.outcome, TrainOutcome::Published { .. }),
             "{trained:?}"

@@ -61,34 +61,17 @@ pub mod targets;
 pub mod train;
 pub mod walk;
 
-use nautilus_common::config::{ConfigError, ConfigResult};
-
+use self::features::FeatureSet;
 use crate::strategy::{Part, Series, StandardConfig, requirements::catalog_keys};
 
-/// Returns what a strategy trading on a model reads (`Part::reads`).
+/// Returns what a strategy trading on a model reads from its already-built `features` and
+/// `config` (`StandardConfig::validate`).
 ///
 /// That is the series its features read, each whole, as the cache keys its points. After them come
 /// the `[data]` series that the target's ATR reads (`catalog_keys`). The ATR is built from what the
 /// strategy reads of the traded instrument (`TargetConfig::atr_bars`), so a `[data]` series serves
 /// it if one does, and none need be listed.
-///
-/// # Errors
-///
-/// Returns an error if the part does not trade on a model (`Part::TAKES_MODEL` is false), fails to
-/// build the features (`Part::features`), or returns none.
-pub fn reads<P: Part>(config: &StandardConfig<P>) -> ConfigResult<Vec<Series>> {
-    if !P::TAKES_MODEL {
-        return Err(ConfigError::invalid_value(
-            "model",
-            "the strategy does not trade on a model (`Part::TAKES_MODEL` is false)",
-        ));
-    }
-    let features = P::features(config)?.ok_or_else(|| {
-        ConfigError::invalid_value(
-            "model",
-            "a strategy trading on a model (`Part::TAKES_MODEL`) must build its features in `Part::features`",
-        )
-    })?;
+pub(crate) fn reads<P: Part>(features: &FeatureSet, config: &StandardConfig<P>) -> Vec<Series> {
     let mut read: Vec<Series> = features
         .bar_types()
         .into_iter()
@@ -119,7 +102,7 @@ pub fn reads<P: Part>(config: &StandardConfig<P>) -> ConfigResult<Vec<Series>> {
             .collect();
         read.extend(by_atr);
     }
-    Ok(read)
+    read
 }
 
 #[cfg(test)]
@@ -127,7 +110,7 @@ mod tests {
     use std::{rc::Rc, slice};
 
     use jiff::SignedDuration;
-    use nautilus_common::config::ConfigError;
+    use nautilus_common::config::{ConfigError, ConfigResult};
     use nautilus_indicators::indicator::Indicator;
     use nautilus_model::{
         data::{CustomData, NautilusDataType},
@@ -248,10 +231,6 @@ mod tests {
                 .build()
                 .map(Some)
                 .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))
-        }
-
-        fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-            reads(config)
         }
     }
 
@@ -602,102 +581,5 @@ mod tests {
             fields,
             ["indicators.filter", "indicators.span", "model.target.limit"]
         );
-    }
-
-    #[rstest]
-    fn reads_refuses_a_part_that_trades_on_no_model() {
-        #[derive(Debug, Clone, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct PlainParams {}
-
-        impl Part for PlainParams {
-            const INSTRUMENTS: usize = 1;
-
-            fn default_base() -> StrategyConfig {
-                StrategyConfig {
-                    strategy_id: Some(StrategyId::from("PLAIN-001")),
-                    ..Default::default()
-                }
-            }
-
-            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-                Ok(config.data.series.clone())
-            }
-        }
-
-        let toml = format!(
-            r#"
-            [data]
-            series = [{GOLD_BARS}]
-            warmup = "1h"
-
-            [trade]
-            instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
-            risk = "0.5%"
-            "#
-        );
-        let config: StandardConfig<PlainParams> = StandardConfig::load(&toml).unwrap();
-
-        let err = reads(&config).unwrap_err();
-        assert!(matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "model"));
-    }
-
-    #[rstest]
-    fn reads_refuses_a_model_part_returning_no_features() {
-        #[derive(Debug, Clone, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct MissingFeatures {}
-
-        impl Part for MissingFeatures {
-            const INSTRUMENTS: usize = 1;
-            const TAKES_MODEL: bool = true;
-
-            fn default_base() -> StrategyConfig {
-                StrategyConfig {
-                    strategy_id: Some(StrategyId::from("MISSING-001")),
-                    ..Default::default()
-                }
-            }
-
-            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-                reads(config)
-            }
-        }
-
-        let toml = format!(
-            r#"
-            [data]
-            series = [{GOLD_BARS}]
-            warmup = "14h"
-
-            [trade]
-            instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
-            risk = "0.5%"
-
-            [model]
-            dataset = {{ commission = {{ rate = "0.00003" }}, balance = "10000000 USD" }}
-            decision = {{ every = "1h" }}
-            target = {TIME_ONLY}
-            retrain = "24h"
-
-            [model.primary]
-            window = "48h"
-            label = {{ net_r = {{ margin = {{ long = "0.5R", short = "0.5R" }} }} }}
-            min_horizons = 30
-            learner = {{ kind = "baseline" }}
-            "#
-        );
-        let config: StandardConfig<MissingFeatures> = toml::from_str(&toml).unwrap();
-
-        let direct_err = reads(&config).unwrap_err();
-        assert!(
-            matches!(direct_err, ConfigError::InvalidValue { ref field, .. } if field == "model"),
-            "{direct_err}"
-        );
-
-        let load_err = StandardConfig::<MissingFeatures>::load(&toml).unwrap_err();
-        let refusals = refusals_of(&load_err);
-        let fields: Vec<&str> = refusals.iter().map(|(field, _)| field.as_str()).collect();
-        assert_eq!(fields, ["model"]);
     }
 }

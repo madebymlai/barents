@@ -388,10 +388,8 @@ fn run(
             deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
-    let backtest = barents::backtest::Backtest {
-        options: requirements.options,
-        ..dataset::backtest(catalog.path(), start(), end())
-    };
+    let mut backtest = dataset::backtest(catalog.path(), start(), end());
+    backtest.requirements.options = requirements.options;
     backtest.run_dataset(probe)?;
     let rows = record
         .take()

@@ -108,7 +108,18 @@ pub(super) fn run_config(backtest: &Backtest) -> anyhow::Result<BacktestRunConfi
 }
 
 /// Returns the run config of a dataset run of `backtest` (`Run::Dataset`).
+///
+/// # Errors
+///
+/// Returns an error if `backtest.requirements.warmup` is non-zero (dataset replay puts feature
+/// warmup into `start`) or if the run config is invalid.
 pub(super) fn dataset_run_config(backtest: &Backtest) -> anyhow::Result<BacktestRunConfig> {
+    anyhow::ensure!(
+        backtest.requirements.warmup.is_zero(),
+        "a dataset run replays [start, end] as given, not `requirements.warmup` ({}): \
+         pass zero warmup and put the feature warmup in `start`",
+        backtest.requirements.warmup
+    );
     config(backtest, Run::Dataset)
 }
 
@@ -145,7 +156,7 @@ fn config(backtest: &Backtest, run: Run) -> anyhow::Result<BacktestRunConfig> {
         ),
     };
     let engine_config = BacktestEngineConfig::builder()
-        .data_engine(warmup::data_engine_config(&backtest.bar_types))
+        .data_engine(warmup::data_engine_config(&backtest.requirements.bar_types))
         .maybe_exec_engine(exec_engine)
         .logging(backtest.logging.clone())
         .build();
@@ -156,7 +167,13 @@ fn config(backtest: &Backtest, run: Run) -> anyhow::Result<BacktestRunConfig> {
         .engine(engine_config)
         .start(UnixNanos::from(start))
         .end(UnixNanos::from(end))
-        .maybe_chunk_size(backtest.custom.is_empty().then_some(CHUNK_SIZE))
+        .maybe_chunk_size(
+            backtest
+                .requirements
+                .custom
+                .is_empty()
+                .then_some(CHUNK_SIZE),
+        )
         .raise_exception(true)
         .dispose_on_completion(false)
         .build()?)
@@ -244,7 +261,7 @@ fn data_config(
     Ok(config?)
 }
 
-/// Returns the custom series of `backtest` (`Backtest::custom`), read from its catalog.
+/// Returns the custom series of `backtest` (`DataRequirements::custom`), read from its catalog.
 ///
 /// The read covers the slices of the run's window, with both ends included. It returns the data
 /// the node cannot load (see `run_config`). The series of a root is read contract by contract
@@ -273,7 +290,7 @@ pub(super) fn custom_data(backtest: &Backtest) -> anyhow::Result<Vec<Data>> {
         .with_context(|| format!("opening the catalog {}", backtest.catalog.display()))?;
     let mut data = Vec::new();
     let custom = backtest
-        .requirements()
+        .requirements
         .custom_slices(backtest.start, backtest.end);
 
     for CustomSlice { series, from, to } in &custom {
@@ -503,20 +520,23 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
-    use crate::{backtest::Commission, strategy::requirements::CustomSeries};
+    use crate::{
+        backtest::Commission,
+        strategy::requirements::{CustomSeries, DataRequirements},
+    };
 
     fn backtest(catalog: &Path) -> Backtest {
         Backtest {
             catalog: catalog.to_path_buf(),
-            options: vec![],
+            requirements: DataRequirements {
+                bar_types: vec![
+                    BarType::from("SXR8.IBIS-1-MINUTE-MID-INTERNAL"),
+                    BarType::from("EUNL.IBIS-1-HOUR-MID-INTERNAL"),
+                ],
+                ..Default::default()
+            },
             start: "2026-07-01T00:00:00Z".parse().unwrap(),
             end: "2026-10-01T00:00:00Z".parse().unwrap(),
-            bar_types: vec![
-                BarType::from("SXR8.IBIS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("EUNL.IBIS-1-HOUR-MID-INTERNAL"),
-            ],
-            ticks: vec![],
-            custom: vec![],
             commission: Commission::PerOrder(Money::from("3 EUR")),
             latency: None,
             pairs: vec![],
@@ -568,10 +588,13 @@ mod tests {
     fn a_backtests_venue_has_the_balances_currency_as_its_base_if_its_broker_has_one() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![
-                BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("SXR8.IBIS-1-MINUTE-MID-INTERNAL"),
-            ],
+            requirements: DataRequirements {
+                bar_types: vec![
+                    BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
+                    BarType::from("SXR8.IBIS-1-MINUTE-MID-INTERNAL"),
+                ],
+                ..Default::default()
+            },
             ..backtest(dir.path())
         };
         let bases = |config: BacktestRunConfig| -> Vec<(String, Option<Currency>)> {
@@ -635,10 +658,13 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![
-                BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
-            ],
+            requirements: DataRequirements {
+                bar_types: vec![
+                    BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
+                    BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
+                ],
+                ..Default::default()
+            },
             latency: latency.map(|latency| Latency::try_from(latency).unwrap()),
             ..backtest(dir.path())
         };
@@ -698,6 +724,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut backtest = backtest(dir.path());
         backtest
+            .requirements
             .bar_types
             .push(BarType::from("SXR8.IBIS-1-HOUR-MID-INTERNAL"));
         let config = run_config(&backtest).unwrap();
@@ -708,9 +735,12 @@ mod tests {
     fn a_composite_bar_type_has_its_source_bars_loaded_by_bar_type() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from(
-                "SXR8.IBIS-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
-            )],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from(
+                    "SXR8.IBIS-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
+                )],
+                ..Default::default()
+            },
             ..backtest(dir.path())
         };
         let config = run_config(&backtest).unwrap();
@@ -732,9 +762,12 @@ mod tests {
     fn a_run_on_a_composite_bar_type_builds_its_bars_as_late_as_a_live_node() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from(
-                "SXR8.IBIS-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
-            )],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from(
+                    "SXR8.IBIS-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
+                )],
+                ..Default::default()
+            },
             ..backtest(dir.path())
         };
         let delay = |config: BacktestRunConfig| {
@@ -800,7 +833,12 @@ mod tests {
     fn a_run_of_a_custom_series_loads_the_other_series_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            custom: vec![CustomSeries::new("Imbalance", "SXR8.IBIS".to_string(), None).unwrap()],
+            requirements: DataRequirements {
+                custom: vec![
+                    CustomSeries::new("Imbalance", "SXR8.IBIS".to_string(), None).unwrap(),
+                ],
+                ..backtest(dir.path()).requirements
+            },
             ..backtest(dir.path())
         };
         let config = run_config(&backtest).unwrap();
@@ -818,7 +856,10 @@ mod tests {
         crate::log_capture::capture(log::LevelFilter::Warn);
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            custom: vec![CustomSeries::new("Signal", "GOLD-SIGNAL".to_string(), None).unwrap()],
+            requirements: DataRequirements {
+                custom: vec![CustomSeries::new("Signal", "GOLD-SIGNAL".to_string(), None).unwrap()],
+                ..backtest(dir.path()).requirements
+            },
             ..backtest(dir.path())
         };
 
@@ -879,7 +920,7 @@ mod tests {
     fn rejects_no_instruments() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![],
+            requirements: DataRequirements::default(),
             ..backtest(dir.path())
         };
         let err = run_config(&backtest).unwrap_err();
@@ -896,10 +937,13 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![
-                BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
-            ],
+            requirements: DataRequirements {
+                bar_types: vec![
+                    BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
+                    BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
+                ],
+                ..Default::default()
+            },
             ..backtest(dir.path())
         };
 
@@ -930,11 +974,14 @@ mod tests {
     fn a_venue_no_broker_trades_starts_with_nothing_in_the_run_s_currency() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL")],
-            ticks: vec![crate::strategy::requirements::TickSeries {
-                data: NautilusDataType::TradeTick,
-                instrument_id: InstrumentId::from("GOLD-FUTURES.LSEDGE"),
-            }],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL")],
+                ticks: vec![crate::strategy::requirements::TickSeries {
+                    data: NautilusDataType::TradeTick,
+                    instrument_id: InstrumentId::from("GOLD-FUTURES.LSEDGE"),
+                }],
+                ..Default::default()
+            },
             ..backtest(dir.path())
         };
         let venues = |config: BacktestRunConfig| -> Vec<(String, OmsType, Vec<String>)> {
@@ -1065,5 +1112,18 @@ mod tests {
             .collect();
 
         assert_eq!(kept, expected);
+    }
+
+    #[rstest]
+    #[case::positive(SignedDuration::from_hours(1))]
+    #[case::negative(SignedDuration::from_hours(-1))]
+    fn a_dataset_run_refuses_non_zero_requirements_warmup(#[case] warmup: SignedDuration) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backtest = backtest(dir.path());
+        backtest.requirements.warmup = warmup;
+
+        let err = dataset_run_config(&backtest).unwrap_err().to_string();
+
+        assert!(err.contains("warmup"), "{err}");
     }
 }

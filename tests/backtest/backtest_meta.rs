@@ -101,8 +101,8 @@ fn train_model(catalog: &TempDir, models: &Path) -> Vec<(Timestamp, Trained)> {
 
     for at in training().retrain_times(start, end).unwrap() {
         let outcome = on_thread(|| {
-            training().train_at(at, |from, to| {
-                replay_of(catalog, features(), &long_only(), from, to)
+            training().train_at(at, |span| {
+                replay_of(catalog, features(), &long_only(), span)
             })
         });
         trained.push((at, outcome));

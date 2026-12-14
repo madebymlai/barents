@@ -159,7 +159,7 @@ fn train_at_t_publishes_a_level_and_a_side_call_model_whose_probes_reload_to_ide
     let models = tempfile::tempdir().unwrap();
     let training = training(&catalog, models.path());
 
-    let trained = training.train_at(t(), |from, to| replay_on(&catalog, features(), from, to));
+    let trained = training.train_at(t(), |span| replay_on(&catalog, features(), span));
 
     assert_eq!(
         trained.outcome,

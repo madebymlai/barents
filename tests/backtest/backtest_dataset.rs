@@ -9,7 +9,7 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 use barents::{
     model::{
         config::ModelConfig,
-        dataset::DatasetRow,
+        dataset::{DatasetRow, ReplaySpan},
         features::{Feature, FeatureSet, Fingerprint},
         targets::{BracketSpec, Distance, Target, TargetConfig},
     },
@@ -55,23 +55,24 @@ fn a_second_build_of_the_same_span_replays_no_day_and_rows_read_back_as_written(
     let (mut replayed, mut settled) = (vec![], vec![]);
 
     let built = dataset
-        .build(first, last, |from, to| {
-            replayed.push((from, to));
-            settled = replay(&catalog, from, to)?;
+        .build(first, last, |span| {
+            replayed.push(span);
+            settled = replay(&catalog, span)?;
             Ok(settled.clone())
         })
         .unwrap();
     let rebuilt = dataset
-        .build(first, last, |_, _| panic!("the second build replayed"))
+        .build(first, last, |_| panic!("the second build replayed"))
         .unwrap();
 
     assert_eq!(built, [first, last]);
     assert_eq!(
         replayed,
-        [(
-            ic::at("00:00:00"),
-            ic::at("00:00:00") + SignedDuration::from_hours(50)
-        )]
+        [ReplaySpan {
+            start: ic::at("00:00:00"),
+            deciding_from: ic::at("00:00:00"),
+            end: ic::at("00:00:00") + SignedDuration::from_hours(50),
+        }]
     );
     assert!(rebuilt.is_empty());
     let end = ic::at("00:00:00") + SignedDuration::from_hours(48);
@@ -124,8 +125,11 @@ fn the_21st_on(features: Rc<FeatureSet>) -> (Vec<Vec<f64>>, Fingerprint) {
         &catalog,
         features,
         &with_meta(),
-        ic::at("00:00:00"),
-        ic::at("00:00:00") + SignedDuration::from_hours(26),
+        ReplaySpan {
+            start: ic::at("00:00:00"),
+            deciding_from: ic::at("00:00:00"),
+            end: ic::at("00:00:00") + SignedDuration::from_hours(26),
+        },
     )
     .unwrap();
     let features = rows.into_iter().map(|row| row.decision.features).collect();
@@ -230,8 +234,8 @@ fn thursday_stored_by_a_build_from(catalog: &TempDir, first: Date) -> Vec<Datase
             .dataset(catalog.path())
             .unwrap();
         dataset
-            .build(first, thursday, |from, to| {
-                replay_on(catalog, two_hour_mean(), from, to)
+            .build(first, thursday, |span| {
+                replay_on(catalog, two_hour_mean(), span)
             })
             .unwrap();
         dataset
@@ -317,8 +321,8 @@ fn stored_by_a_build_to(
             .dataset(catalog.path())
             .unwrap();
         dataset
-            .build(Date::constant(2026, 10, 22), last, |from, to| {
-                replay(catalog, from, to)
+            .build(Date::constant(2026, 10, 22), last, |span| {
+                replay(catalog, span)
             })
             .unwrap();
         dataset.read(from, to).unwrap()
@@ -422,8 +426,8 @@ fn thursday_decided_after_a_warmup_of(warmup: SignedDuration) -> Vec<Timestamp> 
             .dataset(catalog.path())
             .unwrap();
         dataset
-            .build(thursday, thursday, |from, to| {
-                replay_of(&catalog, mid_warming_for(warmup), &config, from, to)
+            .build(thursday, thursday, |span| {
+                replay_of(&catalog, mid_warming_for(warmup), &config, span)
             })
             .unwrap();
         dataset

@@ -13,7 +13,7 @@ The [example strategies](examples/README.md) demonstrate API mechanics only; rea
 
 For model strategies (levels, features, labels, learners, calibration, stores, meta-labeling), read the [model guide](../model/README.md) first. See [Backtest](../backtest/README.md) for replay semantics and [Live](../live/README.md) for node operations.
 
-1. **Create the strategy folder**: Put private strategies in `src/strategy/<name>/` and committed examples in `src/strategy/examples/<name>/`. Define a `Part` for strategy-specific config and validation (implementing `Part::features` when `TAKES_MODEL = true`), a constructor, thin Nautilus wiring, and pure decision logic. `Part::reads` must return the exact set of series the strategy subscribes to and feeds into indicators.
+1. **Create the strategy folder**: Put private strategies in `src/strategy/<name>/` and committed examples in `src/strategy/examples/<name>/`. Define a `Part` for strategy-specific config and validation (implementing `Part::features` when `TAKES_MODEL = true`, or `Part::reads` when `TAKES_MODEL = false`), a constructor, thin Nautilus wiring, and pure decision logic. For plain strategies, `Part::reads` must return the exact set of series the strategy subscribes to and feeds into indicators; for model strategies, validation derives those series from `Part::features` and the target ATR.
 2. **Manage indicator state**: Keep indicator state in at least one Nautilus `ActorIndicator` fed through `Warmup::feeding` (do not register it with Nautilus' built-in strategy indicator registry):
    - Forward every bar from `on_bar` to `Warmup::on_bar` so live bars queue until warmup finishes (see [Warmup](#warmup)).
    - Gate plain strategy decisions on `!Warmup::is_warming()` and indicator initialization directly. Model strategies let `ModelHandle` gate decisions on their own features and target.
@@ -47,7 +47,7 @@ Because `cargo fmt` does not traverse `build.rs`-generated `include!` files, run
 
 ### Series
 
-`[data].series` must match `Part::reads` exactly: missing, extra, and duplicate series (including custom series) fail validation. Always consume `data_requirements()` rather than re-parsing config.
+`[data].series` must match `Part::reads` (or `Part::features` plus target ATR for model strategies) exactly: missing, extra, and duplicate series (including custom series) fail validation. Always consume `data_requirements()` rather than re-parsing config.
 
 If no declared series prices a traded instrument (bars, quotes, or trades), `DataRequirements` automatically adds that instrument's quotes for execution pricing without requiring them in `[data].series`. Book depth, deltas, or custom data alone cannot price Nautilus market orders.
 
@@ -57,7 +57,7 @@ Declare indicator names and argument types in `Part::INDICATORS`, instantiate th
 
 ### Trade sizing
 
-`[trade].instruments` lists instrument IDs only (`trade_size` is rejected in favor of `[trade].risk`). `[trade].risk` specifies per-trade risk as a percentage string between `0%` and `100%` exclusive (for example, `"0.5%"`).
+`[trade].instruments` lists instrument IDs only (unknown keys such as `trade_size` are rejected; size trades with `[trade].risk`). `[trade].risk` specifies per-trade risk as a percentage string between `0%` and `100%` exclusive (for example, `"0.5%"`).
 
 Strategies that do not size by risk (such as target-weight rebalancers) set `Part::SIZES_BY_RISK = false`:
 
@@ -175,7 +175,7 @@ Leave `oms_type` unset so positions inherit the venue's account mode:
 
 ## Warmup
 
-Live runs fetch historical data over `[now - warmup, now]` at startup to hydrate indicators before processing live streams. Backtests replay `[start - warmup, end]` via `Backtest::run_after_warmup` and keep `Warmup::is_warming()` true until `start` (`Warmup::backtest`), matching live warmup and model dataset builds ([Model dataset builds](../model/README.md#building-datasets)).
+Live runs fetch historical data over `[now - warmup, now]` at startup to hydrate indicators before processing live streams. Backtests replay `[start - warmup, end]` via `Backtest::run` (using `requirements.warmup`) and keep `Warmup::is_warming()` true until `start` (`Warmup::backtest`), matching live warmup and model dataset builds ([Model dataset builds](../model/README.md#building-datasets)).
 
 `strategy::warmup::Warmup` manages historical requests and `strategy::subscriptions` starts live subscriptions at the exact timestamp where warmup ends. See [`warmup.rs`](warmup.rs) for request parameters.
 

@@ -35,11 +35,10 @@ pub use self::{
     trades::Trades,
 };
 use crate::{
-    option_series::OptionSeries,
     rolls::ContinuousBars,
     strategy::{
         TradeConfig, conversions,
-        requirements::{CatalogSeries, CustomSeries, DataRequirements, SeriesSlice, TickSeries},
+        requirements::{CatalogSeries, DataRequirements, SeriesSlice, TickSeries},
     },
     venues,
 };
@@ -51,32 +50,14 @@ use crate::{
 pub struct Backtest {
     /// The catalog directory. It serves no request, because the strategy warms up on the replay.
     pub catalog: PathBuf,
-    /// The internal bar types the strategy trades on, and the external bars of each pair it
-    /// converts through (`strategy::requirements::DataRequirements::bar_types`).
+    /// The bar types, tick series, custom series, option series, and warmup the run reads
+    /// (`strategy::requirements::DataRequirements`).
     ///
-    /// Each of their instruments is a simulated venue. The run replays the series the bars are
-    /// built from (`strategy::requirements::catalog_keys`) and the stored books (see `series`).
-    pub bar_types: Vec<BarType>,
-    /// The tick series the strategy reads as they are (see `series`).
-    ///
-    /// Each of their instruments is a simulated venue.
-    pub ticks: Vec<TickSeries>,
-    /// The custom series the strategy reads (`strategy::requirements::DataRequirements::custom`).
-    ///
-    /// The run replays each row when it is known (`lse::LseRow`: a date's row is known at its end).
-    /// The history source of the series' type fills the series, or the catalog does when it is
-    /// written from outside barents (`venues::serves_custom`). Custom series bring no instrument.
-    /// Nautilus decodes custom data by its type's name, which is registered as the process starts
-    /// (`venues::register_custom_data`).
-    pub custom: Vec<CustomSeries>,
-    /// The option series the strategy reads (`strategy::requirements::DataRequirements::options`).
-    ///
-    /// The run reads each series' definitions from the catalog and replays the trades of each
-    /// contract over the slices it is in the set (`option_series::slices`). Each contract is
-    /// registered in the cache as the run starts, as its definition is stored, and its venue is a
-    /// simulated venue. A contract with no trades stored in a slice gets a warning, as any series
-    /// does.
-    pub options: Vec<OptionSeries>,
+    /// Each instrument of `bar_types`, `ticks`, and `options` is a simulated venue. Custom series
+    /// bring no instrument; Nautilus decodes them by their type's registered name
+    /// (`venues::register_custom_data`). When `requirements.warmup` is non-zero, [`Self::run`]
+    /// replays `[start - warmup, end]` and computes return statistics from `start`.
+    pub requirements: DataRequirements,
     pub start: Timestamp,
     pub end: Timestamp,
     /// The commission that each venue's fee model charges (`Commission::fee_model`).
@@ -99,56 +80,39 @@ pub struct Backtest {
 }
 
 impl Backtest {
-    /// Runs `strategy` over the window and returns the Nautilus result with the costs of the fills.
+    /// Runs `strategy` over `[start - requirements.warmup, end]` and returns the Nautilus result
+    /// with the costs of the fills.
     ///
     /// Each venue uses its broker's position mode, or the venue default (`venues::oms_type`).
+    ///
+    /// When `requirements.warmup` is non-zero, the extra `[start - warmup, start)` prefix warms
+    /// indicators and rolling contracts on the replay while the strategy suppresses decisions until
+    /// `start` (`Mode::Backtest`). Return statistics and `returns_series` are computed through
+    /// Nautilus' `PortfolioAnalyzer` over the snapshots starting at `start` (keeping each account's
+    /// last snapshot at or before `start` as its opening equity), so flat warmup days do not dilute
+    /// daily returns.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The inputs are inconsistent (no instruments, `start` not before `end`).
-    /// - The node fails to build or run.
-    /// - A fill of an instrument with quotes has none before it.
+    /// - `requirements.warmup` is negative, `start - warmup` underflows or predates the Unix epoch,
+    ///   or `start` is not before `end`.
+    /// - The inputs are inconsistent (no instruments), the node fails to build or run, or a fill of
+    ///   an instrument with quotes has none before it.
     pub fn run<S>(&self, strategy: S) -> anyhow::Result<Outcome>
     where
         S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
-        let config = node::run_config(self)?;
-        node::run(config, node::custom_data(self)?, strategy, None)
-    }
-
-    /// Runs `strategy` over `[start - warmup, end]` and reports return statistics from `start`.
-    ///
-    /// The extra `[start - warmup, start)` prefix warms indicators and rolling contracts on the
-    /// replay while the strategy suppresses decisions until `start` (`Mode::Backtest`). Return
-    /// statistics and `returns_series` are computed through Nautilus' `PortfolioAnalyzer` over the
-    /// snapshots starting at `start` (keeping each account's last snapshot at or before `start` as
-    /// its opening equity), so flat warmup days do not dilute daily returns.
-    ///
-    /// When `warmup` is zero, this is identical to [`Self::run`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - `warmup` is negative, `start - warmup` underflows or predates the Unix epoch, or `start`
-    ///   is not before `end`.
-    /// - The inputs are inconsistent, the node fails to build or run, or a fill has no preceding
-    ///   quote (see [`Self::run`]).
-    pub fn run_after_warmup<S>(
-        &self,
-        strategy: S,
-        warmup: SignedDuration,
-    ) -> anyhow::Result<Outcome>
-    where
-        S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
-    {
-        let start = warmup_start(self.start, self.end, warmup)?;
+        let warmup = self.requirements.warmup;
 
         if warmup.is_zero() {
-            return self.run(strategy);
+            let config = node::run_config(self)?;
+            return node::run(config, node::custom_data(self)?, strategy, None);
         }
+        let start = warmup_start(self.start, self.end, warmup)?;
         let mut replay = self.clone();
         replay.start = start;
+        replay.requirements.warmup = SignedDuration::ZERO;
         let config = node::run_config(&replay)?;
         node::run(
             config,
@@ -166,9 +130,13 @@ impl Backtest {
     /// (`node::dataset_run_config`). The run purges the cache as it goes, so there is no result to
     /// read.
     ///
+    /// `requirements.warmup` must be zero: dataset replay puts feature warmup into `start`
+    /// (`model::dataset::ReplaySpan`).
+    ///
     /// # Errors
     ///
-    /// Returns an error if the inputs are inconsistent or the node fails to build or run.
+    /// Returns an error if `requirements.warmup` is non-zero, the inputs are inconsistent, or the
+    /// node fails to build or run.
     pub fn run_dataset<S>(&self, strategy: S) -> anyhow::Result<()>
     where
         S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
@@ -204,21 +172,30 @@ impl Backtest {
         refuse_balance(self.balance, &traded, &pairs)
     }
 
-    /// Returns the continuous bars of the bar types on roots over the run, adjusted in `mode`.
+    /// Returns the continuous bars of the bar types on roots over `[start - requirements.warmup, end]`,
+    /// adjusted in `mode`.
     ///
     /// The strategy subscribes to them through
     /// `strategy::subscriptions::Subscriptions::continuous`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `ContinuousBars::read` fails. It fails when a root has no roll over
-    /// `[start, end]`, or a roll has no trade to price it. The config's load
+    /// Returns an error if `requirements.warmup` is invalid for `[start, end]`, or if
+    /// `ContinuousBars::read` fails. It fails when a root has no roll over
+    /// `[start - requirements.warmup, end]`, or a roll has no trade to price it. The config's load
     /// (`strategy::DataConfig`) refuses a bar type on a root not built from trades.
     pub fn continuous_bars(
         &self,
         mode: ContinuousFutureAdjustmentType,
     ) -> anyhow::Result<ContinuousBars> {
-        ContinuousBars::read(&self.catalog, &self.bar_types, self.start, self.end, mode)
+        let start = warmup_start(self.start, self.end, self.requirements.warmup)?;
+        ContinuousBars::read(
+            &self.catalog,
+            &self.requirements.bar_types,
+            start,
+            self.end,
+            mode,
+        )
     }
 
     /// Returns whether the simulated `venue` starts with the balance.
@@ -234,13 +211,14 @@ impl Backtest {
                 .iter()
                 .any(|id| id.venue == venue && !self.pairs.contains(id))
                 || self
+                    .requirements
                     .options
                     .iter()
                     .any(|series| series.underlying().venue == venue))
     }
 
     fn declared(&self) -> BTreeSet<InstrumentId> {
-        self.requirements().instrument_ids().into_iter().collect()
+        self.requirements.instrument_ids().into_iter().collect()
     }
 
     /// The venues of the instruments read and of the option series.
@@ -248,19 +226,13 @@ impl Backtest {
         self.declared()
             .iter()
             .map(|id| id.venue)
-            .chain(self.options.iter().map(|series| series.underlying().venue))
+            .chain(
+                self.requirements
+                    .options
+                    .iter()
+                    .map(|series| series.underlying().venue),
+            )
             .collect()
-    }
-
-    /// A backtest requests no warmup.
-    fn requirements(&self) -> DataRequirements {
-        DataRequirements {
-            bar_types: self.bar_types.clone(),
-            ticks: self.ticks.clone(),
-            custom: self.custom.clone(),
-            options: self.options.clone(),
-            warmup: SignedDuration::ZERO,
-        }
     }
 
     /// Returns the catalog series the run replays.
@@ -302,10 +274,8 @@ impl Backtest {
                     )
                 })
         };
-        let requirements = self.requirements();
-
         let of = |data_type: NautilusDataType, ids: &[InstrumentId]| -> Vec<SeriesSlice> {
-            requirements
+            self.requirements
                 .of_instruments(ids)
                 .contract_slices(from, to)
                 .into_iter()
@@ -323,14 +293,16 @@ impl Backtest {
             DataRequirements {
                 bar_types,
                 ticks,
-                custom: vec![],
-                options: vec![],
-                warmup: SignedDuration::ZERO,
+                ..Default::default()
             }
             .slices(from, to)
         };
-        let bar_instruments: Vec<InstrumentId> =
-            self.bar_types.iter().map(BarType::instrument_id).collect();
+        let bar_instruments: Vec<InstrumentId> = self
+            .requirements
+            .bar_types
+            .iter()
+            .map(BarType::instrument_id)
+            .collect();
         let mut books = Vec::new();
 
         for book in of(NautilusDataType::OrderBookDepth, &bar_instruments) {
@@ -342,7 +314,7 @@ impl Backtest {
 
         for rate in of(
             NautilusDataType::FundingRateUpdate,
-            &requirements.instrument_ids(),
+            &self.requirements.instrument_ids(),
         ) {
             if stored(&rate)? {
                 funding.push(rate);
@@ -350,7 +322,7 @@ impl Backtest {
         }
         let mut built = Vec::new();
 
-        for bar_type in &self.bar_types {
+        for bar_type in &self.requirements.bar_types {
             let has_book = of(
                 NautilusDataType::OrderBookDepth,
                 &[bar_type.instrument_id()],
@@ -371,10 +343,10 @@ impl Backtest {
             .build()
             .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
         let options = self
-            .requirements()
+            .requirements
             .option_slices(&mut catalog, self.start, self.end)?;
         Ok(SeriesSlice::merged(
-            read(built, self.ticks.clone())
+            read(built, self.requirements.ticks.clone())
                 .into_iter()
                 .chain(books)
                 .chain(funding)
@@ -548,17 +520,19 @@ mod tests {
     fn backtest(catalog: &std::path::Path, instruments: &[&str]) -> Backtest {
         Backtest {
             catalog: catalog.to_path_buf(),
-            bar_types: instruments
-                .iter()
-                .map(|id| {
-                    BarType::from(format!("{id}-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL").as_str())
-                })
-                .collect(),
-            options: vec![],
+            requirements: DataRequirements {
+                bar_types: instruments
+                    .iter()
+                    .map(|id| {
+                        BarType::from(
+                            format!("{id}-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL").as_str(),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
             start: "2026-09-01T00:00:00Z".parse().unwrap(),
             end: "2026-09-30T00:00:00Z".parse().unwrap(),
-            ticks: vec![],
-            custom: vec![],
             commission: Commission::Rate(Decimal::ZERO),
             latency: None,
             pairs: vec![],
@@ -650,9 +624,12 @@ mod tests {
                 .unwrap();
         }
         Backtest {
-            bar_types: vec![BarType::from(
-                format!("{GOLD}-1-HOUR-MID-INTERNAL").as_str(),
-            )],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from(
+                    format!("{GOLD}-1-HOUR-MID-INTERNAL").as_str(),
+                )],
+                ..Default::default()
+            },
             ..backtest(dir, &[])
         }
     }
@@ -679,11 +656,14 @@ mod tests {
     fn the_trades_of_a_contract_read_beside_the_bars_of_its_root_are_replayed_once() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
-            ticks: vec![TickSeries {
-                data: NautilusDataType::TradeTick,
-                instrument_id: InstrumentId::from("GCQ26.XCEC"),
-            }],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
+                ticks: vec![TickSeries {
+                    data: NautilusDataType::TradeTick,
+                    instrument_id: InstrumentId::from("GCQ26.XCEC"),
+                }],
+                ..Default::default()
+            },
             start: "2026-07-20T00:00:00Z".parse().unwrap(),
             end: "2026-08-10T00:00:00Z".parse().unwrap(),
             ..backtest(dir.path(), &[])
@@ -719,11 +699,14 @@ mod tests {
             .write_to_parquet(&[depth], None, None, None)
             .unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
-            ticks: vec![TickSeries {
-                data: NautilusDataType::OrderBookDepth,
-                instrument_id: InstrumentId::from("GCQ26.XCEC"),
-            }],
+            requirements: DataRequirements {
+                bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
+                ticks: vec![TickSeries {
+                    data: NautilusDataType::OrderBookDepth,
+                    instrument_id: InstrumentId::from("GCQ26.XCEC"),
+                }],
+                ..Default::default()
+            },
             start: "2026-07-20T00:00:00Z".parse().unwrap(),
             end: "2026-08-10T00:00:00Z".parse().unwrap(),
             ..backtest(dir.path(), &[])

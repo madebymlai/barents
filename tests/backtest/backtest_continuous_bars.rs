@@ -4,8 +4,11 @@
 //! the roll), so the spread is 49.00. The bars are 30-minute LAST bars over a run from 23:00 to
 //! 01:00.
 
-use barents::backtest::{Backtest, Commission};
-use jiff::Timestamp;
+use barents::{
+    backtest::{Backtest, Commission},
+    strategy::requirements::DataRequirements,
+};
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_model::{
     data::BarType,
@@ -27,10 +30,10 @@ const BARS: &str = "GC.XCEC-30-MINUTE-LAST-INTERNAL";
 fn backtest(catalog: &TempDir) -> Backtest {
     Backtest {
         catalog: catalog.path().to_path_buf(),
-        bar_types: vec![BarType::from(BARS)],
-        ticks: vec![],
-        custom: vec![],
-        options: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(BARS)],
+            ..Default::default()
+        },
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),
@@ -121,6 +124,25 @@ fn forward_ratio_bars_scale_the_post_roll_bars_by_the_ratio() {
             flat(tuesday("23:30:00"), "3991.00"),
             flat(wednesday("00:00:00"), "3992.00"),
             flat(wednesday("01:00:00"), "3992.99"),
+        ]
+    );
+}
+
+#[rstest]
+fn continuous_bars_reads_rolls_occurring_during_warmup() {
+    let catalog = rolls::catalog();
+    let mut backtest = backtest(&catalog);
+    backtest.start = wednesday("00:30:00");
+    backtest.requirements.warmup = SignedDuration::from_mins(90);
+
+    let got = run(&backtest, ContinuousFutureAdjustmentType::BackwardSpread);
+
+    assert_eq!(
+        got.bars,
+        [
+            flat(tuesday("23:30:00"), "4040.00"),
+            flat(wednesday("00:00:00"), "4041.00"),
+            flat(wednesday("01:00:00"), "4042.00"),
         ]
     );
 }

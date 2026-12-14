@@ -216,12 +216,12 @@ fn bond_yields_backtest() -> (tempfile::TempDir, Backtest) {
     std::thread::spawn(move || fill_bond_yields(&dir))
         .join()
         .unwrap();
-    let backtest = Backtest {
-        custom: vec![us10y()],
+    let mut backtest = Backtest {
         start: november("12T00:00:00"),
         end: november("13T12:00:00"),
         ..ic::backtest(&catalog)
     };
+    backtest.requirements.custom = vec![us10y()];
     (catalog, backtest)
 }
 
@@ -230,12 +230,9 @@ fn bond_yields_backtest() -> (tempfile::TempDir, Backtest) {
 /// and the probe gets none.
 #[rstest]
 fn a_backtest_of_rows_stored_under_other_metadata_fails_naming_both() {
-    let (_catalog, backtest) = bond_yields_backtest();
+    let (_catalog, mut backtest) = bond_yields_backtest();
     let us02y = declared("US02Y");
-    let backtest = Backtest {
-        custom: vec![us02y.clone()],
-        ..backtest
-    };
+    backtest.requirements.custom = vec![us02y.clone()];
 
     let (err, replayed) = std::thread::spawn(move || {
         let replayed = Rc::new(RefCell::new(Vec::new()));
@@ -266,7 +263,7 @@ fn a_strategy_gets_a_custom_series_through_its_subscriptions() {
         let got = Rc::new(RefCell::new(Vec::new()));
         let probe = Subscribed {
             core: core(),
-            subscriptions: Subscriptions::new(vec![], vec![], backtest.custom.clone()),
+            subscriptions: Subscriptions::new(vec![], vec![], backtest.requirements.custom.clone()),
             got: Rc::clone(&got),
         };
         backtest.run(probe).unwrap();

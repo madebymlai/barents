@@ -18,7 +18,6 @@
 //! flow matches to a relative 1e-5.
 
 use barents::{
-    backtest::Backtest,
     model::handle::{Mode, SettledRows},
     strategy::{
         Part,
@@ -187,10 +186,8 @@ fn rows() -> Vec<(Timestamp, f64)> {
         },
     );
     let catalog = catalog();
-    let backtest = Backtest {
-        options,
-        ..dataset::backtest(catalog.path(), start(), end())
-    };
+    let mut backtest = dataset::backtest(catalog.path(), start(), end());
+    backtest.requirements.options = options;
     backtest.run_dataset(probe).unwrap();
     record
         .take()
@@ -401,10 +398,8 @@ mod on_october_s_future {
             },
         );
         let catalog = catalog();
-        let backtest = Backtest {
-            options,
-            ..dataset::backtest(catalog.path(), start(), end())
-        };
+        let mut backtest = dataset::backtest(catalog.path(), start(), end());
+        backtest.requirements.options = options;
         backtest.run_dataset(probe).unwrap();
         record
             .take()

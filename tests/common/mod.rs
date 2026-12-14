@@ -28,6 +28,7 @@ use barents::{
         DataConfig, IndicatorsConfig, Part, Series, Session, TradeConfig, TradedInstrument,
         conversions::Conversions,
         ema::{EmaCross, EmaCrossConfig, EmaParams},
+        requirements::DataRequirements,
     },
 };
 use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit, civil::time, tz::TimeZone};
@@ -202,17 +203,17 @@ pub(crate) fn backtest(
 ) -> Backtest {
     Backtest {
         catalog: catalog.to_path_buf(),
-        bar_types: vec![BarType::from(MID_BAR_TYPE)],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(MID_BAR_TYPE)],
+            ..Default::default()
+        },
         start,
         end,
-        ticks: vec![],
-        custom: vec![],
         commission: Commission::PerOrder(Money::from(commission)),
         latency: None,
         pairs: vec![],
         balance: Money::from("10000 EUR"),
         logging: LoggerConfig::default(),
-        options: vec![],
     }
 }
 

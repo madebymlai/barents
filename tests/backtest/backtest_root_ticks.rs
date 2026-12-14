@@ -138,10 +138,9 @@ fn rows_of(
             deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
-    let backtest = barents::backtest::Backtest {
-        ticks: requirements.ticks,
-        ..dataset::backtest(catalog.path(), tuesday("23:00:00"), wednesday("01:00:00"))
-    };
+    let mut backtest =
+        dataset::backtest(catalog.path(), tuesday("23:00:00"), wednesday("01:00:00"));
+    backtest.requirements.ticks = requirements.ticks;
     backtest.run_dataset(probe).unwrap();
     let record = record.take();
     record

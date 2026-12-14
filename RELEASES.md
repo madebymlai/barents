@@ -4,7 +4,14 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed `Backtest` to hold `DataRequirements`, folded `run_after_warmup` into `run`, and rejected non-zero warmup in `run_dataset`; update `Backtest` callers
+- Changed `Dataset` and `Training` replay hooks to take `ReplaySpan`, removing `warmup` getters; read `span.deciding_from` or call `dataset::replay`
+- Removed `model::reads` and the `trade_size` TOML hint; drop `Part::reads` overrides on model strategies and migrate `trade_size` to `[trade].risk`
 - Changed `store::VERSION` to 20 and typed primary/meta configs, `ModelKind`, `StoredPrimary`, and `model::projection`; retrain models and update callers
+
+### Fixes
+
+- Fixed `StandardConfig::load` and `validate` to reject meta-only features when `[model.meta]` is absent and build `Part::features` once
 
 ---
 

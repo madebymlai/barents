@@ -4096,10 +4096,7 @@ mod tests {
         use nautilus_common::config::{ConfigError, ConfigResult};
         use serde::Deserialize;
 
-        use crate::{
-            model::reads,
-            strategy::{Part, StandardConfig},
-        };
+        use crate::strategy::{Part, StandardConfig};
 
         #[derive(Debug, Clone, Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -4121,10 +4118,6 @@ mod tests {
                     .build()
                     .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
                 Ok(Some(features))
-            }
-
-            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-                reads(config)
             }
         }
 

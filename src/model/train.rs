@@ -110,7 +110,7 @@ use super::{
     blueprint::Stored,
     calibration::{CenteredSlope, Expected, Ksplit, Line},
     config::Margins,
-    dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
+    dataset::{Dataset, DatasetRow, DaysRead, ReplaySpan, SchemaMismatch},
     deciding::{DecidingModels, MetaVerdict},
     earnings::Example,
     learner::{LearnerConfig, Model, TrainingSet},
@@ -320,7 +320,7 @@ impl Training {
     pub fn train_at(
         &self,
         at: Timestamp,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
     ) -> Trained {
         let mut reached = Reached::default();
         let outcome = match self.models.model_sets() {
@@ -354,7 +354,7 @@ impl Training {
         &self,
         from: Timestamp,
         to: Timestamp,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
         mut on_trained: impl FnMut(Timestamp, Trained),
     ) -> anyhow::Result<()> {
         let times = self.schedule.retrain_times(from, to)?;
@@ -437,7 +437,7 @@ impl Training {
     fn model_set(
         &self,
         fits: Fits<&MetaFitting>,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
         reached: &mut Reached,
     ) -> anyhow::Result<PathBuf> {
         let at = fits.at;
@@ -1567,7 +1567,7 @@ mod tests {
         let training = training(dir.path(), config());
         let t = at("2026-01-07T00:00:00Z");
 
-        let trained = training.train_at(t, |_, _| Ok(rows()));
+        let trained = training.train_at(t, |_| Ok(rows()));
 
         assert_eq!(
             trained,
@@ -1640,7 +1640,7 @@ mod tests {
         let expected_short = (20.0 * -0.4 + 17.0 * 0.5) / 37.0;
         let expected_mean_r = f64::midpoint(expected_long, expected_short);
 
-        let trained = training(dir.path(), baseline_config.clone()).train_at(end, |_, _| Ok(rows));
+        let trained = training(dir.path(), baseline_config.clone()).train_at(end, |_| Ok(rows));
 
         assert!(trained.succeeded(), "{trained:?}");
         let model_set = model_set(dir.path(), &baseline_config, end);
@@ -1712,7 +1712,7 @@ mod tests {
             })
             .collect();
 
-        let trained = training(dir.path(), lgbm_config.clone()).train_at(end, |_, _| Ok(rows));
+        let trained = training(dir.path(), lgbm_config.clone()).train_at(end, |_| Ok(rows));
 
         assert!(trained.succeeded(), "{trained:?}");
         let model_set = model_set(dir.path(), &lgbm_config, end);
@@ -1726,7 +1726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = at("2026-01-07T00:00:00Z");
 
-        training(dir.path(), config()).train_at(t, |_, _| Ok(rows()));
+        training(dir.path(), config()).train_at(t, |_| Ok(rows()));
 
         let model_set = model_set(dir.path(), &config(), t);
         let (level, side_call, _) = pair_of(&model_set);
@@ -1753,7 +1753,7 @@ mod tests {
         rows[5].decision.features = vec![f64::INFINITY];
 
         let trained =
-            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -1774,7 +1774,7 @@ mod tests {
         rows[5].decision.features = vec![f64::MAX];
 
         let trained =
-            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -1796,7 +1796,7 @@ mod tests {
         rows[1].outcomes.short.unit = Money::from("0 USD");
 
         let trained =
-            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -1812,7 +1812,7 @@ mod tests {
         let models = models(dir.path(), &config());
         models.break_publishing();
 
-        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
+        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows()));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -1836,7 +1836,7 @@ mod tests {
         let mut rows = rows();
         rows[5].outcomes.short.pnl = Money::from("-2 USD");
 
-        let trained = training(dir.path(), long_only.clone()).train_at(t, |_, _| Ok(rows));
+        let trained = training(dir.path(), long_only.clone()).train_at(t, |_| Ok(rows));
 
         assert!(
             matches!(trained.outcome, Outcome::Published { .. }),
@@ -1901,7 +1901,7 @@ mod tests {
         config.primary.learner = learner;
 
         let trained =
-            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
+            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows()));
 
         assert!(trained.succeeded(), "{trained:?}");
         assert_eq!(
@@ -1940,7 +1940,7 @@ mod tests {
         ];
 
         let trained =
-            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(side_rows));
+            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(side_rows));
 
         assert!(trained.succeeded(), "{trained:?}");
         assert_eq!(
@@ -1954,14 +1954,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut replays = vec![];
 
-        training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |from, to| {
-            replays.push((from, to));
+        training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |span| {
+            replays.push(span);
             Ok(rows())
         });
 
         assert_eq!(
             replays,
-            [(at("2026-01-06T00:00:00Z"), at("2026-01-07T00:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-06T00:00:00Z"),
+                deciding_from: at("2026-01-06T00:00:00Z"),
+                end: at("2026-01-07T00:00:00Z"),
+            }]
         );
     }
 
@@ -1973,7 +1977,7 @@ mod tests {
         publish_model_set(dir.path(), &config(), "2026-01-07T00:00:00Z", (0.8, 0.8));
         models(dir.path(), &config()).drop_manifest(t);
 
-        let trained = training.train_at(t, |_, _| Ok(rows()));
+        let trained = training.train_at(t, |_| Ok(rows()));
 
         assert!(
             trained.outcome == published(dir.path(), &config(), t),
@@ -1994,8 +1998,8 @@ mod tests {
         publish_model_set(dir.path(), &config(), "2026-01-07T00:00:00Z", (0.5, 0.5));
         let mut replays = vec![];
 
-        let trained = training.train_at(t, |from, to| {
-            replays.push((from, to));
+        let trained = training.train_at(t, |span| {
+            replays.push(span);
             Ok(rows())
         });
 
@@ -2018,13 +2022,20 @@ mod tests {
         publish_model_set(dir.path(), &never(), "2026-01-06T00:00:00Z", (0.5, 0.5));
         let mut replays = vec![];
 
-        let trained = training.train_at(seventh, |from, to| {
-            replays.push((from, to));
+        let trained = training.train_at(seventh, |span| {
+            replays.push(span);
             Ok(rows())
         });
 
         assert_eq!(trained.outcome, published(dir.path(), &never(), seventh));
-        assert_eq!(replays, [(sixth, seventh)]);
+        assert_eq!(
+            replays,
+            [ReplaySpan {
+                start: sixth,
+                deciding_from: sixth,
+                end: seventh,
+            }]
+        );
         assert_eq!(model_sets(dir.path(), &never()), [sixth, seventh]);
     }
 
@@ -2034,7 +2045,7 @@ mod tests {
         let training = training(dir.path(), config());
         let t = at("2026-01-07T00:00:00Z");
 
-        training.train_at(t, |_, _| Ok(rows()));
+        training.train_at(t, |_| Ok(rows()));
 
         assert_eq!(model_sets(dir.path(), &config()), [t]);
         let model_set = model_set(dir.path(), &config(), t);
@@ -2065,7 +2076,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = at("2026-01-07T00:00:00Z");
 
-        let trained = training(dir.path(), config()).train_at(t, |_, _| Ok(rows()));
+        let trained = training(dir.path(), config()).train_at(t, |_| Ok(rows()));
 
         assert!(
             matches!(trained.outcome, Outcome::Published { .. }),
@@ -2105,7 +2116,7 @@ mod tests {
         ];
 
         let trained =
-            training(dir.path(), baseline_config.clone()).train_at(t, |_, _| Ok(overlapping));
+            training(dir.path(), baseline_config.clone()).train_at(t, |_| Ok(overlapping));
 
         assert!(trained.succeeded(), "{trained:?}");
         let model_set = model_set(dir.path(), &baseline_config, t);
@@ -2208,7 +2219,7 @@ mod tests {
             })
             .collect();
 
-        let trained = training(dir.path(), config.clone()).train_at(end, |_, _| Ok(rows));
+        let trained = training(dir.path(), config.clone()).train_at(end, |_| Ok(rows));
 
         assert!(trained.succeeded(), "{trained:?}");
         let model_set = model_set(dir.path(), &config, end);
@@ -2230,7 +2241,7 @@ mod tests {
         );
         let training = training(dir.path(), long_only.clone());
 
-        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
+        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows()));
 
         assert!(
             matches!(trained.outcome, Outcome::Published { .. }),
@@ -2248,7 +2259,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let training = training(dir.path(), config());
 
-        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_, _| {
+        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_| {
             anyhow::bail!("the catalog does not cover the window")
         });
 
@@ -2275,8 +2286,8 @@ mod tests {
         }))
         .horizons();
 
-        let trained = training(dir.path(), three.clone())
-            .train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+        let trained =
+            training(dir.path(), three.clone()).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -2333,7 +2344,7 @@ mod tests {
         ];
 
         let trained = training(dir.path(), four.clone())
-            .train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(overlapping));
+            .train_at(at("2026-01-07T00:00:00Z"), |_| Ok(overlapping));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -2365,7 +2376,7 @@ mod tests {
         rows.drain(1..6);
 
         let trained =
-            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -2542,7 +2553,7 @@ mod tests {
             })
             .collect();
 
-        let trained = training.train_at(at("2026-01-07T02:00:00Z"), |_, _| Ok(wide));
+        let trained = training.train_at(at("2026-01-07T02:00:00Z"), |_| Ok(wide));
 
         assert!(
             matches!(trained.outcome, Outcome::Failed(Failure::SchemaMismatch(_))),
@@ -2661,12 +2672,12 @@ mod tests {
         dir: &Path,
         config: ModelConfig,
         rows: Vec<TargetRow>,
-    ) -> (ModelStore, Trained, Vec<(Timestamp, Timestamp)>) {
+    ) -> (ModelStore, Trained, Vec<ReplaySpan>) {
         let models = models(dir, &config);
         let training = training(dir, config);
         let mut replays = vec![];
-        let trained = training.train_at(at("2026-01-08T00:00:00Z"), |from, to| {
-            replays.push((from, to));
+        let trained = training.train_at(at("2026-01-08T00:00:00Z"), |span| {
+            replays.push(span);
             Ok(rows)
         });
         (models, trained, replays)
@@ -2851,7 +2862,7 @@ mod tests {
         let features = with_mid_1(declared);
         let models = models_on(dir.path(), Rc::clone(&features), &day_meta());
         let trained = training_on(dir.path(), features, day_meta())
-            .train_at(at("2026-01-08T00:00:00Z"), |_, _| Ok(two_days_with_mid_1()));
+            .train_at(at("2026-01-08T00:00:00Z"), |_| Ok(two_days_with_mid_1()));
         assert!(trained.succeeded(), "{trained:?}");
         let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
         let (level, side_call, _) = pair_of(&model_set);
@@ -3066,7 +3077,11 @@ mod tests {
 
         assert_eq!(
             replays,
-            [(at("2026-01-06T00:00:00Z"), at("2026-01-08T00:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-06T00:00:00Z"),
+                deciding_from: at("2026-01-06T00:00:00Z"),
+                end: at("2026-01-08T00:00:00Z"),
+            }]
         );
     }
 
@@ -3324,8 +3339,8 @@ mod tests {
         over.train_over(
             from,
             to,
-            |start, end| {
-                replays.push((start, end));
+            |span| {
+                replays.push(span);
                 Ok(all.clone())
             },
             |at, trained| outcomes.push((at, trained)),
@@ -3333,14 +3348,18 @@ mod tests {
         .unwrap();
 
         for t in seq.retrain_times(from, to).unwrap() {
-            let trained = seq.train_at(t, |_, _| Ok(all.clone()));
+            let trained = seq.train_at(t, |_| Ok(all.clone()));
             assert!(trained.succeeded(), "{trained:?}");
         }
 
         // Single replay covers [first_replay_from, last_retrain_at] and never reads past last_at.
         assert_eq!(
             replays,
-            [(at("2026-01-06T00:00:00Z"), at("2026-01-09T00:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-06T00:00:00Z"),
+                deciding_from: at("2026-01-06T00:00:00Z"),
+                end: at("2026-01-09T00:00:00Z"),
+            }]
         );
         assert_eq!(outcomes.len(), 3);
         assert_eq!(outcomes[0].1.reached.days, Some(days(1, 0)));
@@ -3365,7 +3384,7 @@ mod tests {
         let from = at("2026-01-07T00:00:00Z");
         let to = at("2026-01-10T00:00:00Z");
         training
-            .train_over(from, to, |_, _| Ok(span_rows()), |_, _| {})
+            .train_over(from, to, |_| Ok(span_rows()), |_, _| {})
             .unwrap();
 
         let mut outcomes = vec![];
@@ -3373,7 +3392,7 @@ mod tests {
             .train_over(
                 from,
                 to,
-                |_, _| panic!("a published span replayed"),
+                |_| panic!("a published span replayed"),
                 |at, trained| outcomes.push((at, trained.outcome)),
             )
             .unwrap();
@@ -3394,7 +3413,7 @@ mod tests {
         let training = training(dir.path(), config());
         let all = span_rows();
         let first = at("2026-01-07T00:00:00Z");
-        assert!(training.train_at(first, |_, _| Ok(all.clone())).succeeded());
+        assert!(training.train_at(first, |_| Ok(all.clone())).succeeded());
 
         let events = std::cell::RefCell::new(vec![]);
         let mut replays = vec![];
@@ -3403,9 +3422,9 @@ mod tests {
             .train_over(
                 first,
                 at("2026-01-10T00:00:00Z"),
-                |start, end| {
+                |span| {
                     events.borrow_mut().push("replay".to_string());
-                    replays.push((start, end));
+                    replays.push(span);
                     Ok(all.clone())
                 },
                 |at, trained| {
@@ -3419,7 +3438,11 @@ mod tests {
         // at Jan 8's window start (Jan 7).
         assert_eq!(
             replays,
-            [(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-07T00:00:00Z"),
+                deciding_from: at("2026-01-07T00:00:00Z"),
+                end: at("2026-01-09T00:00:00Z"),
+            }]
         );
         assert_eq!(
             *events.borrow(),
@@ -3447,7 +3470,7 @@ mod tests {
             .build(
                 "2026-01-06".parse().unwrap(),
                 "2026-01-08".parse().unwrap(),
-                |_, _| Ok(all.clone()),
+                |_| Ok(all.clone()),
             )
             .unwrap();
 
@@ -3456,7 +3479,7 @@ mod tests {
             .train_over(
                 from,
                 to,
-                |_, _| panic!("a cached catalog replayed"),
+                |_| panic!("a cached catalog replayed"),
                 |_, trained| days_read.push(trained.reached.days),
             )
             .unwrap();
@@ -3477,7 +3500,7 @@ mod tests {
             .train_over(
                 at("2026-01-07T00:00:00Z"),
                 at("2026-01-10T00:00:00Z"),
-                |_, _| anyhow::bail!("order denied"),
+                |_| anyhow::bail!("order denied"),
                 |_, _| emitted += 1,
             )
             .unwrap_err();
