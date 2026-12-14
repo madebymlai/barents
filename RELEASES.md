@@ -1,6 +1,6 @@
 # Barents 0.4.0
 
-Released on TBD (UTC).
+Released on 2026-12-14 (UTC).
 
 ### Enhancements
 
@@ -53,6 +53,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Added `CONTRIBUTING.md` and a Contributing section to the root README
 - Changed the root README to fold the workflow commands into Quick start using the `model_ema` example
 - Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
