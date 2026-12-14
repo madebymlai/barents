@@ -12,7 +12,6 @@ Because of that, open an issue before writing code for a new feature so we can a
 
 - **Report bugs**: Found broken behavior, a crash, or something that does not match its docs? Open a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) with the config, command, and what went wrong.
 - **Suggest improvements**: Open an [enhancement request](.github/ISSUE_TEMPLATE/feature_request.md) describing the problem you ran into. New features are reviewed closely to make sure every addition earns its ongoing complexity.
-- **Track upstream gaps**: If something is missing upstream, use the [upstream tracking](.github/ISSUE_TEMPLATE/upstream_tracking.md) template.
 - **Improve docs and examples**: Fixing a confusing explanation, stale reference, or unclear error message is always appreciated.
 - **Send pull requests**: Pick up an open issue or open one for your idea, then open a pull request against `develop`.
 
