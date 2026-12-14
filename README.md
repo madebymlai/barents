@@ -110,6 +110,12 @@ NAUTILUS_IB_RUN=1 cargo test --test live ib_gateway:: -- --nocapture
 - **Venues**: [IB](src/venues/ib/README.md), [IC Markets](src/venues/ic/README.md), [Pepperstone](src/venues/pepperstone/README.md), [OKX](src/venues/okx/README.md), [LSE](src/venues/lse/README.md), [Databento](src/venues/databento/README.md).
 - **Adapter crates**: [cTrader](crates/ctrader/README.md) (shared by IC Markets and Pepperstone) and [LSE](crates/lse/README.md) (data-only client).
 
+## Contributing
+
+Bug reports, fixes, test coverage, and documentation improvements are welcome. New features go through a high bar to keep Barents lean - open an issue first to check whether an idea fits before writing code.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and local checks. Contributions are licensed under [Apache-2.0](LICENSE).
+
 ## Disclaimer
 
 This is a personal research project and not financial advice. Trading involves risk of loss; deploy live only what you have thoroughly backtested and paper traded.

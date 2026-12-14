@@ -1,6 +1,9 @@
 # Barents 0.4.0
 
-Released on TBD (UTC).
+Released on 2026-12-14 (UTC).
+
+> [!IMPORTANT]
+> Helix Trader has been renamed to **Barents** in this release. The package, crate, CLI binary, Redis resources, and default trader ID are now `barents`, `barents-redis`, and `BARENTS-001` (see **Breaking Changes** below).
 
 ### Enhancements
 
@@ -43,6 +46,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Added a root `Makefile` wrapping common build, test, lint, doc, and pre-commit commands
 - Changed the remaining out-of-line unit test files into inline `#[cfg(test)]` modules inside their parent source files
 - Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
 - Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process
@@ -53,6 +57,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Added `CONTRIBUTING.md` and a Contributing section to the root README
 - Changed the root README to fold the workflow commands into Quick start using the `model_ema` example
 - Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
