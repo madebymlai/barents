@@ -321,15 +321,18 @@ pub struct ReplaySpan {
 ///
 /// # Errors
 ///
-/// Returns an error if the catalog cannot be read, a traded instrument or conversion pair is
-/// missing from `catalog`, or the pairs do not reach a traded instrument's P&L currency from the
-/// dataset balance currency.
+/// Returns an error if `config` has no model, the catalog cannot be read, a traded instrument or
+/// conversion pair is missing from `catalog`, or the pairs do not reach a traded instrument's P&L
+/// currency from the dataset balance currency.
 pub fn refuse_balance<P: Part>(catalog: &Path, config: &StandardConfig<P>) -> anyhow::Result<()> {
+    let Some(model) = &config.model else {
+        anyhow::bail!("the config has no model (`Part::TAKES_MODEL` is false)");
+    };
     let traded = catalog::instruments(catalog, &config.trade.instrument_ids())
         .context("reading the instruments traded")?;
     let pairs = catalog::instruments(catalog, config.trade.conversions.pairs())
         .context("reading the pairs of [trade] conversions")?;
-    backtest::refuse_balance(config.model().dataset.balance, &traded, &pairs).context(
+    backtest::refuse_balance(model.dataset.balance, &traded, &pairs).context(
         "the dataset balance ([model] dataset), which a model's targets and the decisions' \
          payoff features are sized at",
     )
@@ -343,14 +346,17 @@ pub fn refuse_balance<P: Part>(catalog: &Path, config: &StandardConfig<P>) -> an
 ///
 /// # Errors
 ///
-/// Returns an error if the strategy cannot be built, the run fails, or a target's order was denied
-/// or a side's reference size rounds to none (`SettledRows::take`).
+/// Returns an error if `config` has no model, the strategy cannot be built, the run fails, or a
+/// target's order was denied or a side's reference size rounds to none (`SettledRows::take`).
 pub fn replay<S: Runnable>(
     catalog: &Path,
     config: &StandardConfig<S::Params>,
     span: ReplaySpan,
     logging: LoggerConfig,
 ) -> anyhow::Result<Vec<TargetRow>> {
+    let Some(model) = &config.model else {
+        anyhow::bail!("the config has no model (`Part::TAKES_MODEL` is false)");
+    };
     let mut requirements = config.data_requirements();
     requirements.warmup = SignedDuration::ZERO;
     let rows = SettledRows::default();
@@ -358,7 +364,7 @@ pub fn replay<S: Runnable>(
         rows: rows.clone(),
         deciding_from: span.deciding_from,
     };
-    let venue = config.model().dataset;
+    let venue = &model.dataset;
     let backtest = Backtest {
         catalog: catalog.to_path_buf(),
         requirements,
@@ -2229,5 +2235,45 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[rstest]
+    fn refuse_balance_and_replay_refuse_a_non_model_config() {
+        use crate::strategy::ema::{EmaCross, EmaCrossConfig};
+
+        let toml = format!(
+            r#"
+            [data]
+            series = [
+                {{ data = "bars", instrument_id = "{GOLD}", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
+            ]
+            warmup = "1h"
+
+            [indicators]
+            fast = {{ period = 1 }}
+            slow = {{ period = 2 }}
+
+            [trade]
+            instruments = [{{ instrument_id = "{GOLD}" }}]
+            risk = "0.5%"
+            "#
+        );
+        let config = EmaCrossConfig::load(&toml).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let span = ReplaySpan {
+            start: at("2026-01-05T00:00:00Z"),
+            deciding_from: at("2026-01-05T00:00:00Z"),
+            end: at("2026-01-06T00:00:00Z"),
+        };
+
+        let balance_err = refuse_balance(dir.path(), &config).unwrap_err();
+        assert!(
+            balance_err.to_string().contains("no model"),
+            "{balance_err}"
+        );
+
+        let replay_err =
+            replay::<EmaCross>(dir.path(), &config, span, LoggerConfig::default()).unwrap_err();
+        assert!(replay_err.to_string().contains("no model"), "{replay_err}");
     }
 }

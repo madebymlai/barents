@@ -172,24 +172,27 @@ impl Backtest {
         refuse_balance(self.balance, &traded, &pairs)
     }
 
-    /// Returns the continuous bars of the bar types on roots over the run, adjusted in `mode`.
+    /// Returns the continuous bars of the bar types on roots over `[start - requirements.warmup, end]`,
+    /// adjusted in `mode`.
     ///
     /// The strategy subscribes to them through
     /// `strategy::subscriptions::Subscriptions::continuous`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `ContinuousBars::read` fails. It fails when a root has no roll over
-    /// `[start, end]`, or a roll has no trade to price it. The config's load
+    /// Returns an error if `requirements.warmup` is invalid for `[start, end]`, or if
+    /// `ContinuousBars::read` fails. It fails when a root has no roll over
+    /// `[start - requirements.warmup, end]`, or a roll has no trade to price it. The config's load
     /// (`strategy::DataConfig`) refuses a bar type on a root not built from trades.
     pub fn continuous_bars(
         &self,
         mode: ContinuousFutureAdjustmentType,
     ) -> anyhow::Result<ContinuousBars> {
+        let start = warmup_start(self.start, self.end, self.requirements.warmup)?;
         ContinuousBars::read(
             &self.catalog,
             &self.requirements.bar_types,
-            self.start,
+            start,
             self.end,
             mode,
         )

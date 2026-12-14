@@ -261,7 +261,7 @@ fn data_config(
     Ok(config?)
 }
 
-/// Returns the custom series of `backtest` (`Backtest::custom`), read from its catalog.
+/// Returns the custom series of `backtest` (`DataRequirements::custom`), read from its catalog.
 ///
 /// The read covers the slices of the run's window, with both ends included. It returns the data
 /// the node cannot load (see `run_config`). The series of a root is read contract by contract

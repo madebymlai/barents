@@ -336,10 +336,7 @@ fn a_feature_on_custom_data_and_quotes_gets_both_replayed_in_time_order() {
         },
     );
     let backtest = Backtest {
-        requirements: DataRequirements {
-            warmup: SignedDuration::ZERO,
-            ..requirements
-        },
+        requirements,
         ..dataset::backtest(catalog.path(), ic::at("09:00:00"), ic::at("12:00:00"))
     };
 
