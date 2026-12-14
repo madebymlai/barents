@@ -43,6 +43,7 @@ Released on 2026-12-14 (UTC).
 
 ### Internal Improvements
 
+- Added a root `Makefile` wrapping common build, test, lint, doc, and pre-commit commands
 - Changed the remaining out-of-line unit test files into inline `#[cfg(test)]` modules inside their parent source files
 - Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
 - Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process

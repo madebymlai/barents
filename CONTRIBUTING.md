@@ -32,17 +32,17 @@ git checkout -b my-change
 If you have `prek` installed, enable the local hooks so formatting, lints, markdown checks, and commit-message rules run automatically:
 
 ```sh
-prek install
+make install-hooks
 ```
 
 ### Local checks
 
-Before opening a pull request, run the test suite, Clippy, and the pre-commit hooks against `develop`:
+Before opening a pull request, run the test suite, Clippy, and the pre-commit hooks against `develop` (run `make help` or check [Makefile](Makefile) for the underlying commands):
 
 ```sh
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-CHANGED_BASE_SHA=$(git merge-base origin/develop HEAD) prek run --all-files
+make test
+make clippy
+make pre-commit
 ```
 
 - If you change a strategy folder (`src/strategy/examples/<name>/`), also run its strategy-gated unit tests: `cargo test --features strategy-tests --lib strategy::<name>::`.
