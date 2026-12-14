@@ -15,11 +15,11 @@ use std::{path::Path, rc::Rc};
 
 use barents::{
     model::{
-        config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
+        config::{Margins, MetaConfig, ModelConfig, SideMargin},
         features::FeatureSet,
         handle::Decision,
         schedule::Retrain,
-        store::{ModelStore, StoredLevel, StoredModelSet},
+        store::{ModelStore, StoredModelSet, StoredPrimary},
         targets::Side,
         train::{Outcome, Trained},
     },
@@ -33,7 +33,7 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        baseline_of, blueprint, hourly_trades, level, meta_baseline_of, missing, model_set, r,
+        baseline_of, blueprint, hourly_trades, meta_baseline_of, meta_level, missing, model_set, r,
         replay_of, trade_on, walk, with_margins,
     },
     ic,
@@ -43,13 +43,8 @@ fn features() -> Rc<FeatureSet> {
     missing().build().unwrap()
 }
 
-fn meta() -> LevelConfig {
-    level(
-        SignedDuration::from_hours(46),
-        NetR {
-            margin: Margin::Single(R::new(f64::MIN)),
-        },
-    )
+fn meta() -> MetaConfig {
+    meta_level(SignedDuration::from_hours(46), R::new(f64::MIN))
 }
 
 fn long_only() -> ModelConfig {
@@ -58,12 +53,9 @@ fn long_only() -> ModelConfig {
             retrain: Retrain::Every(SignedDuration::from_hours(24)),
             ..hourly_trades()
         },
-        Margins {
-            long: Some(SideMargin::Any),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::Any),
     );
-    config.levels.meta = Some(meta());
+    config.meta = Some(meta());
     config
 }
 
@@ -118,14 +110,9 @@ fn train_model(catalog: &TempDir, models: &Path) -> Vec<(Timestamp, Trained)> {
         let published = model_store(models).read(at).unwrap();
         model_store(models)
             .publish(&StoredModelSet {
-                levels: Levels {
-                    primary: StoredLevel::One(Box::new(baseline_of(
-                        &features(),
-                        &long_only(),
-                        Side::Long,
-                        tenths,
-                    ))),
-                    ..published.levels
+                primary: StoredPrimary::OneSide {
+                    side: Side::Long,
+                    model: Box::new(baseline_of(&features(), &long_only(), Side::Long, tenths)),
                 },
                 ..published
             })
@@ -170,17 +157,14 @@ fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run
     assert_eq!(store.model_sets().unwrap(), retrains);
     for (&at, tenths) in retrains.iter().zip([4, 6, 8]) {
         let published = store.read(at).unwrap();
-        assert!(published.levels.meta.is_some(), "{at}");
+        assert!(published.meta.is_some(), "{at}");
         store
             .publish(&StoredModelSet {
-                levels: Levels {
-                    meta: Some(StoredLevel::One(Box::new(meta_baseline_of(
-                        &features(),
-                        &long_only(),
-                        tenths,
-                    )))),
-                    ..published.levels
-                },
+                meta: Some(Box::new(meta_baseline_of(
+                    &features(),
+                    &long_only(),
+                    tenths,
+                ))),
                 ..published
             })
             .unwrap();

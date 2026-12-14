@@ -42,12 +42,10 @@ pub enum Retrain {
     Never,
 }
 
-/// A strategy's retrain and the row windows of its models.
+/// A strategy's retrain schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
     retrain: Retrain,
-    primary: SignedDuration,
-    meta: Option<SignedDuration>,
 }
 
 /// A value for each model of a strategy.
@@ -62,23 +60,33 @@ pub struct Models<T> {
 
 /// What a train does (`Schedule::plan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Plan {
+pub enum Plan<M = ()> {
     /// Keeps the published model set valid from the train's time.
     Keep,
     /// Trains a model set valid from the train's time.
-    Train(Fits),
+    Train(Fits<M>),
+}
+
+/// The fits needed to train a meta model at `window.at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaFit {
+    /// The primary fitted as of `at - meta.window`. Its picks over `window` are the meta's rows.
+    /// Not published.
+    pub out_of_fold: Fit,
+    /// The meta's own row window, `[at - meta.window, at)`.
+    pub window: Fit,
 }
 
 /// What a train fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fits {
+pub struct Fits<M = ()> {
     /// The train's time. The model set is valid from it.
     pub at: Timestamp,
     /// The fit of the primary.
     pub primary: Fit,
-    /// Set with a meta. Holds the primary fitted as of the meta's window before `at`. Its picks
-    /// over `[its time, at)` are the meta's rows. Not published.
-    pub out_of_fold: Option<Fit>,
+    /// Set when the strategy has a meta, pairing its fit windows with caller-supplied meta state
+    /// `M`.
+    pub meta: Option<(MetaFit, M)>,
 }
 
 /// A fit as of `at`.
@@ -93,11 +101,9 @@ pub struct Fit {
 impl Schedule {
     /// Returns the schedule of a `[model]` section.
     #[must_use]
-    pub fn of_model(config: &ModelConfig) -> Self {
+    pub const fn of_model(config: &ModelConfig) -> Self {
         Self {
             retrain: config.retrain,
-            primary: config.levels.primary.window,
-            meta: config.levels.meta.as_ref().map(|meta| meta.window),
         }
     }
 
@@ -144,27 +150,44 @@ impl Schedule {
     ///
     /// `model_sets` holds the valid-froms of the model sets in the store.
     #[must_use]
-    pub fn plan(&self, at: Timestamp, model_sets: &[Timestamp]) -> Plan {
+    pub fn plan<M>(
+        &self,
+        at: Timestamp,
+        model_sets: &[Timestamp],
+        primary_window: SignedDuration,
+        meta: Option<(SignedDuration, M)>,
+    ) -> Plan<M> {
         if model_sets.contains(&at) {
             return Plan::Keep;
         }
-        let fit = |at: Timestamp| Fit {
-            from: at - self.primary,
-            at,
+        let fit = |end: Timestamp| Fit {
+            from: end - primary_window,
+            at: end,
         };
         Plan::Train(Fits {
             at,
             primary: fit(at),
-            out_of_fold: self.meta.map(|window| fit(at - window)),
+            meta: meta.map(|(meta_window, state)| {
+                let oof_at = at - meta_window;
+                (
+                    MetaFit {
+                        out_of_fold: fit(oof_at),
+                        window: Fit { from: oof_at, at },
+                    },
+                    state,
+                )
+            }),
         })
     }
 }
 
-impl Fits {
+impl<M> Fits<M> {
     /// Returns where the train's one replay starts, which is the first row a fit reads.
     #[must_use]
     pub fn replay_from(&self) -> Timestamp {
-        self.out_of_fold.unwrap_or(self.primary).from
+        self.meta
+            .as_ref()
+            .map_or(self.primary.from, |(meta, _)| meta.out_of_fold.from)
     }
 }
 
@@ -377,22 +400,12 @@ mod tests {
     fn daily() -> Schedule {
         Schedule {
             retrain: Retrain::Every(day()),
-            primary: hours(24),
-            meta: Some(hours(48)),
         }
     }
 
     fn never() -> Schedule {
         Schedule {
             retrain: Retrain::Never,
-            ..daily()
-        }
-    }
-
-    fn without_meta(schedule: Schedule) -> Schedule {
-        Schedule {
-            meta: None,
-            ..schedule
         }
     }
 
@@ -407,11 +420,21 @@ mod tests {
         }
     }
 
-    fn train(at: &str, primary: Fit, out_of_fold: Option<Fit>) -> Plan {
+    fn meta_fit(oof_from: &str, oof_at: &str, at: &str) -> (MetaFit, ()) {
+        (
+            MetaFit {
+                out_of_fold: fit(oof_from, oof_at),
+                window: fit(oof_at, at),
+            },
+            (),
+        )
+    }
+
+    fn train(at: &str, primary: Fit, meta: Option<(MetaFit, ())>) -> Plan {
         Plan::Train(Fits {
             at: self::at(at),
             primary,
-            out_of_fold,
+            meta,
         })
     }
 
@@ -423,15 +446,23 @@ mod tests {
 
     #[rstest]
     #[case::retrained_of_the_train(daily(), &[SIXTH, SEVENTH], Plan::Keep)]
-    #[case::retrained_of_the_day_before(daily(), &[SIXTH], train(SEVENTH, fit(SIXTH, SEVENTH), Some(fit(FOURTH, FIFTH))))]
+    #[case::retrained_of_the_day_before(daily(), &[SIXTH], train(SEVENTH, fit(SIXTH, SEVENTH), Some(meta_fit(FOURTH, FIFTH, SEVENTH))))]
     #[case::never_retrained_of_the_train(never(), &[SIXTH, SEVENTH], Plan::Keep)]
-    #[case::never_retrained_of_the_day_before(never(), &[FIFTH, SIXTH, EIGHTH], train(SEVENTH, fit(SIXTH, SEVENTH), Some(fit(FOURTH, FIFTH))))]
+    #[case::never_retrained_of_the_day_before(never(), &[FIFTH, SIXTH, EIGHTH], train(SEVENTH, fit(SIXTH, SEVENTH), Some(meta_fit(FOURTH, FIFTH, SEVENTH))))]
     fn the_model_set_valid_from_the_train_is_kept_and_one_before_it_is_not(
         #[case] schedule: Schedule,
         #[case] valid_froms: &[&str],
         #[case] plan: Plan,
     ) {
-        assert_eq!(schedule.plan(at(SEVENTH), &model_sets(valid_froms)), plan);
+        assert_eq!(
+            schedule.plan(
+                at(SEVENTH),
+                &model_sets(valid_froms),
+                hours(24),
+                Some((hours(48), ())),
+            ),
+            plan
+        );
     }
 
     #[rstest]
@@ -445,8 +476,17 @@ mod tests {
         #[case] valid_froms: &[&str],
     ) {
         assert_eq!(
-            schedule.plan(at(SEVENTH), &model_sets(valid_froms)),
-            train(SEVENTH, fit(SIXTH, SEVENTH), Some(fit(FOURTH, FIFTH)))
+            schedule.plan(
+                at(SEVENTH),
+                &model_sets(valid_froms),
+                hours(24),
+                Some((hours(48), ())),
+            ),
+            train(
+                SEVENTH,
+                fit(SIXTH, SEVENTH),
+                Some(meta_fit(FOURTH, FIFTH, SEVENTH))
+            )
         );
     }
 
@@ -455,16 +495,19 @@ mod tests {
     #[case::never_retrained(never())]
     fn without_a_meta_a_train_fits_the_primary_alone(#[case] schedule: Schedule) {
         assert_eq!(
-            without_meta(schedule).plan(at(SEVENTH), &[]),
+            schedule.plan::<()>(at(SEVENTH), &[], hours(24), None),
             train(SEVENTH, fit(SIXTH, SEVENTH), None)
         );
     }
 
     #[rstest]
-    #[case::with_a_meta(daily(), FOURTH)]
-    #[case::without_a_meta(without_meta(daily()), SIXTH)]
-    fn the_replay_starts_at_the_first_row_fitted(#[case] schedule: Schedule, #[case] from: &str) {
-        let Plan::Train(fits) = schedule.plan(at(SEVENTH), &[]) else {
+    #[case::with_a_meta(Some((hours(48), ())), FOURTH)]
+    #[case::without_a_meta(None, SIXTH)]
+    fn the_replay_starts_at_the_first_row_fitted(
+        #[case] meta: Option<(SignedDuration, ())>,
+        #[case] from: &str,
+    ) {
+        let Plan::Train(fits) = daily().plan(at(SEVENTH), &[], hours(24), meta) else {
             panic!("no train");
         };
 

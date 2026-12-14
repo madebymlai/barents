@@ -18,17 +18,16 @@ use barents::{
         blueprint::ModelBlueprint,
         calibration::{CenteredSlope, Line},
         config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            Level, LevelConfig, Margins, MetaConfig, MetaLabel, ModelConfig, PrimaryConfig,
+            PrimaryLabel, SideMargin,
         },
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
         features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
-        store::{
-            ModelCalibration, ModelManifest, ModelRole, Probe, StoredLevel, StoredModel,
-            StoredModelSet,
-        },
+        projection::{MetaProjection, SideProjection},
+        store::{ModelKind, ModelManifest, Probe, StoredModel, StoredModelSet, StoredPrimary},
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{
@@ -207,26 +206,32 @@ pub(crate) fn config() -> ModelConfig {
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .levels(Levels {
-            primary: level(
-                SignedDuration::from_hours(46),
-                NetR {
-                    margin: Margin::PerSide(Margins {
-                        long: Some(SideMargin::AtLeast(R::new(0.0))),
-                        short: Some(SideMargin::AtLeast(R::new(0.0))),
-                    }),
-                },
+        .primary(primary_level(
+            SignedDuration::from_hours(46),
+            Margins::both(
+                SideMargin::AtLeast(R::new(0.0)),
+                SideMargin::AtLeast(R::new(0.0)),
             ),
-            meta: None,
-        })
+        ))
         .build()
 }
 
-/// Builds a fake learner's level labeled with the net R `rule`: a window of `window`, and a row
-/// fitting each fold at the fewest.
-pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
+/// Builds a fake learner's primary level with `margin`: a window of `window`, and a row fitting
+/// each fold at the fewest.
+pub(crate) fn primary_level(window: SignedDuration, margin: Margins) -> PrimaryConfig {
     LevelConfig::builder()
-        .label(Label::NetR(rule))
+        .label(PrimaryLabel::NetR { margin })
+        .window(window)
+        .min_horizons(1)
+        .learner(LearnerConfig::Fake {})
+        .build()
+}
+
+/// Builds a fake learner's meta level with `margin`: a window of `window`, and a row fitting each
+/// fold at the fewest.
+pub(crate) fn meta_level(window: SignedDuration, margin: R) -> MetaConfig {
+    LevelConfig::builder()
+        .label(MetaLabel::NetR { margin })
         .window(window)
         .min_horizons(1)
         .learner(LearnerConfig::Fake {})
@@ -236,21 +241,13 @@ pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
 /// Returns `config` with its primary trading the sides of `margins`.
 pub(crate) fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
     let mut config = config;
-    config.levels.primary.label = Label::NetR(NetR {
-        margin: Margin::PerSide(margins),
-    });
+    config.primary.label = PrimaryLabel::NetR { margin: margins };
     config
 }
 
 /// Returns the margins of `config`'s primary.
 pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
-    let Label::NetR(NetR {
-        margin: Margin::PerSide(margins),
-    }) = config.levels.primary.label
-    else {
-        panic!("{:?}", config.levels.primary.label);
-    };
-    margins
+    config.primary.margins()
 }
 
 /// Lets an hourly decision trade even when its predecessor reached its time limit.
@@ -561,12 +558,18 @@ pub(crate) fn model_set(
     primary: StoredModel,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
+    let side = match primary.manifest.kind {
+        ModelKind::Long { .. } => Side::Long,
+        ModelKind::Short { .. } => Side::Short,
+        other => panic!("expected one-sided primary model, was {other:?}"),
+    };
     StoredModelSet {
         valid_from,
-        levels: Levels {
-            primary: StoredLevel::One(Box::new(primary)),
-            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+        primary: StoredPrimary::OneSide {
+            side,
+            model: Box::new(primary),
         },
+        meta: meta.map(Box::new),
     }
 }
 
@@ -579,12 +582,22 @@ pub(crate) fn baseline_of(
     side: Side,
     tenths: usize,
 ) -> StoredModel {
-    let names = features
-        .level(Level::Primary)
-        .side_names(&config.target.payoff_names());
+    let names = SideProjection::new(
+        features.level(Level::Primary),
+        side,
+        &config.target.payoff_names(),
+    )
+    .names()
+    .to_vec();
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, ModelRole::of(side), &set)
+    stored_baseline(
+        features,
+        config,
+        names,
+        ModelKind::one_side(side, AS_PREDICTED),
+        &set,
+    )
 }
 
 /// Builds a baseline meta model of the sides, predicting an R of `r(tenths)` whatever the row.
@@ -593,54 +606,57 @@ pub(crate) fn meta_baseline_of(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names = features
-        .level(Level::Meta)
-        .meta_names(&config.target.payoff_names());
+    let names = MetaProjection::new(features.level(Level::Meta), &config.target.payoff_names())
+        .names()
+        .to_vec();
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, ModelRole::Meta, &set)
+    stored_baseline(
+        features,
+        config,
+        names,
+        ModelKind::Meta {
+            calibration: CALIBRATION,
+            out_of_fold: Timestamp::UNIX_EPOCH,
+        },
+        &set,
+    )
 }
 
 fn stored_baseline(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     feature_names: Vec<String>,
-    role: ModelRole,
+    kind: ModelKind,
     set: &TrainingSet,
 ) -> StoredModel {
     let fingerprint = blueprint(Rc::clone(features), config.clone())
         .fingerprint()
         .unwrap();
-    baseline_stored(fingerprint.to_string(), feature_names, config, role, set)
+    baseline_stored(fingerprint.to_string(), feature_names, config, kind, set)
 }
 
-/// Builds a model of `role` that predicts the mean of its labels, its manifest's baseline, whatever
-/// the row. A meta is calibrated by `CALIBRATION`, a one-sided primary's model by `AS_PREDICTED`.
+/// Builds a model of `kind` that predicts the mean of its labels, its manifest's baseline,
+/// whatever the row.
 pub(crate) fn baseline_stored(
     fingerprint: String,
     feature_names: Vec<String>,
     config: &ModelConfig,
-    role: ModelRole,
+    kind: ModelKind,
     set: &TrainingSet,
 ) -> StoredModel {
     let width = feature_names.len();
     let model = LearnerConfig::Baseline {}.fit(set).unwrap();
     let probe = vec![0.5; width];
     let prediction = model.predict(&probe).unwrap();
-    let calibration = Some(match role {
-        ModelRole::Meta => ModelCalibration::Centered(CALIBRATION),
-        _ => ModelCalibration::Line(AS_PREDICTED),
-    });
     StoredModel {
         manifest: ModelManifest {
             fingerprint,
             feature_names,
             target: config.target.clone(),
-            role,
+            kind,
             learner: LearnerConfig::Baseline {},
-            calibration,
             baseline: prediction,
-            out_of_fold: None,
             probes: vec![Probe {
                 prediction,
                 row: probe,

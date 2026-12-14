@@ -73,7 +73,7 @@ impl ModelBlueprint {
         config.target.validate(config.decision, &requirements)?;
         let unread = features.only(Level::Meta);
         anyhow::ensure!(
-            config.levels.meta.is_some() || unread.is_empty(),
+            config.meta.is_some() || unread.is_empty(),
             "the features {unread:?} are declared for the meta alone (`Declared::meta`), and the \
              model has no [model.meta] to read them"
         );
@@ -185,7 +185,7 @@ mod tests {
                 AUD, STRATEGY, at, baseline, config, features, meta, requirements, with_meta,
             },
             features::testing::{MID, tables},
-            store::StoredLevel,
+            store::StoredPrimary,
         },
         strategy::{Declared, EmaArgs, Series},
     };
@@ -273,7 +273,7 @@ mod tests {
             .stored(&dir.path().join("catalog"), &dir.path().join("models"))
             .unwrap();
         let mut published = baseline("2026-10-22T00:00:00Z", 8);
-        let StoredLevel::One(long) = &mut published.levels.primary else {
+        let StoredPrimary::OneSide { model: long, .. } = &mut published.primary else {
             panic!("{published:?}");
         };
         long.manifest.fingerprint = model.dataset.fingerprint().to_string();

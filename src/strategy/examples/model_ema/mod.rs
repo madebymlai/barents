@@ -258,7 +258,7 @@ mod tests {
         let model = ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml"))
             .unwrap()
             .model();
-        let primary = &model.levels.primary;
+        let primary = &model.primary;
         let LearnerConfig::LightGbm(learner) = &primary.learner else {
             panic!("not LightGBM: {:?}", primary.learner);
         };

@@ -3,22 +3,20 @@
 //! The binary's `train` uses it at one time, or at each retrain time of a span
 //! (`Training::retrain_times`). Live retrains use it too. A backtest trains nothing (`walk`).
 //!
-//! A strategy's levels (`config::Levels`) are a primary and, if it has one, a meta
-//! (`model::meta`). Each level's models follow its label's rule, and the train branches on the pair
-//! of rules in one place (`Training::model_set`). The primary's per-side `margin` decides its
-//! models from the sides it trades (`config::Margins::traded`), each side's realized net R
-//! `Y_s = pnl_s / unit_s` taken first (`earnings::Trade::realized`), so that sides of other units
-//! combine in R:
+//! A strategy's levels (`config::ModelConfig`) are a primary and, if it has one, a meta
+//! (`model::meta`). The primary's non-empty `margins` (`config::Margins`) decide its models from
+//! the sides it trades, each side's realized net R `Y_s = pnl_s / unit_s` taken first
+//! (`earnings::Trade::realized`), so that sides of other units combine in R:
 //! - Both sides: a level model regresses their mean `(Y_L + Y_S) / 2`, and a side-call model the
 //!   long's less the short's, `Y_L - Y_S`. Both read one row of each decision: the primary's
 //!   features (`features::LevelFeatures`), then the mean of the sides' payoff features, then the
-//!   long's less the short's (`features::LevelFeatures::pair_row`). They share rows, window,
-//!   folds and calibration (`calibration::Ksplit`).
+//!   long's less the short's (`projection::PairProjection`). They share rows, window, folds and
+//!   calibration (`calibration::Ksplit`).
 //! - One side: its model regresses its `Y_s` on the primary's features, then the side's payoff
-//!   features (`features::LevelFeatures::side_row`), calibrated by its level line alone.
+//!   features (`projection::SideProjection`), calibrated by its level line alone.
 //!
-//! Each uses the names its model store checks (`store::ModelLevel::feature_names`). The meta's
-//! single `margin` gives it one model.
+//! Each uses the names its model store checks (`store::PrimaryLevel::feature_names`,
+//! `store::MetaLevel::feature_names`). The meta's margin gives it one model.
 //!
 //! A train publishes the models as one model set (`store::StoredModelSet`) valid from its time, or
 //! publishes nothing. A decision uses the primary and meta of one train together.
@@ -105,24 +103,26 @@
 use std::{fmt::Display, ops::Range, path::PathBuf};
 
 use anyhow::Context;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
 
 use super::{
     blueprint::Stored,
     calibration::{CenteredSlope, Expected, Ksplit, Line},
-    config::{Label, Levels, Margin, Margins, NetR, Traded},
+    config::Margins,
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
-    deciding::{DecidingModels, MetaVerdict, Picked},
+    deciding::{DecidingModels, MetaVerdict},
     earnings::Example,
-    features::LevelFeatures,
     learner::{LearnerConfig, Model, TrainingSet},
     meta,
-    schedule::{Fit, Fits, Plan, Schedule},
+    payoff::Picked,
+    projection::MetaProjection,
+    schedule::{Fit, Fits, MetaFit, Plan, Schedule},
     spans::{Horizons, Span, Spans},
     store::{
-        ComponentModel, LoadedModel, ModelCalibration, ModelLevel, ModelManifest, ModelRole,
-        ModelStore, Pair, Probe, StoredLevel, StoredModel, StoredModelSet,
+        ComponentModel, ComponentRole, LoadedModel, LoadedPrimary, MetaLevel, ModelKind,
+        ModelManifest, ModelStore, PrimaryLevel, PrimaryRule, Probe, StoredModel, StoredModelSet,
+        StoredPrimary,
     },
     targets::{Side, TargetConfig, TargetRow},
 };
@@ -140,24 +140,37 @@ pub struct Training {
     dataset: Dataset,
     schedule: Schedule,
     models: ModelStore,
-    levels: Levels<Fitting>,
+    primary: PrimaryFitting,
+    meta: Option<MetaFitting>,
 }
 
-/// How a level's models are fitted.
+/// Shared cross-fitting settings for a level.
 #[derive(Debug)]
 struct Fitting {
-    label: Label,
-    /// The features the level reads.
-    features: LevelFeatures,
     feature_names: Vec<String>,
     min_horizons: usize,
     learner: LearnerConfig,
 }
 
-/// A primary's pair fitted on its window: as a decision uses it, and as it is published.
-struct PairFit {
-    pair: Pair,
-    stored: StoredLevel,
+#[derive(Debug)]
+struct PrimaryFitting {
+    rule: PrimaryRule,
+    window: SignedDuration,
+    fitting: Fitting,
+}
+
+#[derive(Debug)]
+struct MetaFitting {
+    margin: R,
+    projection: MetaProjection,
+    window: SignedDuration,
+    fitting: Fitting,
+}
+
+/// A primary fitted on its window: as a decision uses it, and as it is published.
+struct PrimaryFit {
+    loaded: LoadedPrimary,
+    stored: StoredPrimary,
 }
 
 /// A fold of a window's rows: the rows it holds, and the rows its models are fitted on.
@@ -264,14 +277,25 @@ impl Training {
             schedule,
         } = model;
         let config = blueprint.config();
-        let levels = models.levels().map(|_, level| Fitting::of(level));
+        let primary = PrimaryFitting::of(models.primary());
+        let meta = models.meta().map(MetaFitting::of);
         Self {
             dataset,
             schedule,
             models,
-            levels,
+            primary,
+            meta,
             target: config.target.clone(),
         }
+    }
+
+    fn plan(&self, at: Timestamp, model_sets: &[Timestamp]) -> Plan<&MetaFitting> {
+        self.schedule.plan(
+            at,
+            model_sets,
+            self.primary.window,
+            self.meta.as_ref().map(|meta| (meta.window, meta)),
+        )
     }
 
     /// Returns a train's retrain times over `[from, to)`, in time order
@@ -301,10 +325,10 @@ impl Training {
         let mut reached = Reached::default();
         let outcome = match self.models.model_sets() {
             Err(e) => failed(&e),
-            Ok(model_sets) => match self.schedule.plan(at, &model_sets) {
+            Ok(model_sets) => match self.plan(at, &model_sets) {
                 Plan::Keep => Outcome::AlreadyPublished,
                 Plan::Train(fits) => self
-                    .model_set(&fits, replay, &mut reached)
+                    .model_set(fits, replay, &mut reached)
                     .map_or_else(|e| failed(&e), |model_set| Outcome::Published { model_set }),
             },
         };
@@ -335,9 +359,9 @@ impl Training {
     ) -> anyhow::Result<()> {
         let times = self.schedule.retrain_times(from, to)?;
         let model_sets = self.models.model_sets()?;
-        let plans: Vec<(Timestamp, Plan)> = times
+        let plans: Vec<(Timestamp, Plan<&MetaFitting>)> = times
             .into_iter()
-            .map(|at| (at, self.schedule.plan(at, &model_sets)))
+            .map(|at| (at, self.plan(at, &model_sets)))
             .collect();
         let Some(first_train) = plans
             .iter()
@@ -391,7 +415,7 @@ impl Training {
                             &mut attributed_through,
                         )?);
                         let rows = self.dataset.read_settled(fits.replay_from(), at, &span)?;
-                        self.fit_model_set(&fits, &rows, &mut reached)
+                        self.fit_model_set(fits, &rows, &mut reached)
                     })();
                     let outcome = result
                         .map_or_else(|e| failed(&e), |model_set| Outcome::Published { model_set });
@@ -412,7 +436,7 @@ impl Training {
     /// meta names it.
     fn model_set(
         &self,
-        fits: &Fits,
+        fits: Fits<&MetaFitting>,
         replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
         reached: &mut Reached,
     ) -> anyhow::Result<PathBuf> {
@@ -422,91 +446,52 @@ impl Training {
         self.fit_model_set(fits, &rows, reached)
     }
 
-    /// # Panics
-    ///
-    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
     fn fit_model_set(
         &self,
-        fits: &Fits,
+        fits: Fits<&MetaFitting>,
         rows: &[DatasetRow],
         reached: &mut Reached,
     ) -> anyhow::Result<PathBuf> {
-        let at = fits.at;
-        let Label::NetR(NetR {
-            margin: Margin::PerSide(margins),
-        }) = self.levels.primary.label
-        else {
-            unreachable!("a primary with a single `margin` is refused at load")
-        };
-        let meta = match (&self.levels.meta, fits.out_of_fold) {
-            (
-                Some(
-                    level @ Fitting {
-                        label:
-                            Label::NetR(NetR {
-                                margin: Margin::Single(margin),
-                            }),
-                        ..
-                    },
-                ),
-                Some(out_of_fold),
-            ) => {
-                let meta = self.meta(level, *margin, margins, out_of_fold, at, rows, reached)?;
-                Some(StoredLevel::One(Box::new(meta)))
-            }
-            (Some(_), _) => unreachable!(
-                "a meta behind a primary has a single `margin`, or is refused at load, and its \
-                 train fits out of fold (`Schedule::plan`)"
-            ),
-            _ => None,
-        };
-        let primary = self.pair(margins, fits.primary, rows, &mut reached.primary)?;
+        let meta = fits
+            .meta
+            .map(|(meta_fit, meta)| self.fit_meta(meta, meta_fit, rows, reached))
+            .transpose()?;
+        let primary = self.fit_primary(fits.primary, rows, &mut reached.primary)?;
         self.models.publish(&StoredModelSet {
-            valid_from: at,
-            levels: Levels {
-                primary: primary.stored,
-                meta,
-            },
+            valid_from: fits.at,
+            primary: primary.stored,
+            meta: meta.map(Box::new),
         })
     }
 
-    /// Learns the meta model of `level`, which takes a trade from `margin`, at `at` from the picks
-    /// on `rows` of the out-of-fold pair, whose sides trade from `margins`.
+    /// Learns the meta model of `meta` over `meta_fit` from the picks on `rows` of the out-of-fold
+    /// primary.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The out-of-fold pair's fit fails, naming it.
+    /// - The out-of-fold primary's fit fails, naming it.
     /// - A model fails to predict.
     /// - The meta's fit or check fails, naming the meta.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the meta's level and rule, its pair's, and its figures"
-    )]
-    fn meta(
+    fn fit_meta(
         &self,
-        level: &Fitting,
-        margin: R,
-        margins: Margins,
-        out_of_fold: Fit,
-        at: Timestamp,
+        meta: &MetaFitting,
+        meta_fit: MetaFit,
         rows: &[DatasetRow],
         reached: &mut Reached,
     ) -> anyhow::Result<StoredModel> {
-        let pair = self
-            .pair(margins, out_of_fold, rows, &mut reached.out_of_fold)
-            .with_context(|| format!("fitting the out-of-fold pair as of {}", out_of_fold.at))?
-            .pair;
-        let window = in_fit(
-            rows,
-            Fit {
-                from: out_of_fold.at,
-                at,
-            },
-        );
-        let primary = &self.levels.primary.features;
-        let examples = meta::examples(&window, &level.features, |row| {
-            DecidingModels::pick_among(&pair, margins, primary, &row.features, row.payoffs())
+        let out_of_fold = self
+            .fit_primary(meta_fit.out_of_fold, rows, &mut reached.out_of_fold)
+            .with_context(|| {
+                format!(
+                    "fitting the out-of-fold pair as of {}",
+                    meta_fit.out_of_fold.at
+                )
+            })?
+            .loaded;
+        let window = in_fit(rows, meta_fit.window);
+        let examples = meta::examples(&window, &meta.projection, |row| {
+            DecidingModels::pick_among(&out_of_fold, &row.features, row.payoffs())
         })
         .context("making the meta model's rows")?;
         let spans: Vec<Span> = examples
@@ -524,11 +509,12 @@ impl Training {
             .map(|example| example.features)
             .collect();
         let labeled = Labeled {
-            name: ModelRole::Meta.name(),
+            name: "meta",
             rows: &rows,
             labels: &residuals,
         };
-        let (refit, slope) = level
+        let (refit, slope) = meta
+            .fitting
             .cross_fit_meta(&spans, labeled, &realized, &mut reached.meta)
             .context("fitting the meta model")?;
         record_picks(
@@ -538,34 +524,35 @@ impl Training {
                 .iter()
                 .zip(&expected)
                 .filter(|&(&prediction, &expected_r)| {
-                    MetaVerdict::of(expected_r, slope.apply(prediction), margin).accepted()
+                    MetaVerdict::of(expected_r, slope.apply(prediction), meta.margin).accepted()
                 })
                 .count(),
         );
         self.stored(
-            level,
+            &meta.fitting,
             &refit,
-            ModelRole::Meta,
-            Some(ModelCalibration::Centered(slope)),
-            Some(out_of_fold.at),
+            ModelKind::Meta {
+                calibration: slope,
+                out_of_fold: meta_fit.out_of_fold.at,
+            },
         )
         .context("checking the meta model")
     }
 
-    /// Fits the primary's pair of the sides `margins` trade on the window of `fit` in `rows`, and
-    /// calibrates it out of fold (`Fitting::cross_fit_orthogonal`, `Fitting::cross_fit_one`).
+    /// Fits the primary on the window of `fit` in `rows`, and calibrates it out of fold
+    /// (`Fitting::cross_fit_orthogonal`, `Fitting::cross_fit_one`).
     ///
     /// # Errors
     ///
     /// Returns an error if the fit, its calibration or a model's check fails.
-    fn pair(
+    fn fit_primary(
         &self,
-        margins: Margins,
         fit: Fit,
         rows: &[DatasetRow],
         reached: &mut Option<Rows>,
-    ) -> anyhow::Result<PairFit> {
-        let level = &self.levels.primary;
+    ) -> anyhow::Result<PrimaryFit> {
+        let level = &self.primary.fitting;
+        let margins = self.primary.rule.margins();
         let window = in_fit(rows, fit);
         let spans: Vec<Span> = window
             .iter()
@@ -575,11 +562,15 @@ impl Training {
             })
             .collect();
 
-        match margins.traded() {
-            Traded::Both => {
+        match &self.primary.rule {
+            PrimaryRule::Orthogonal {
+                long,
+                short,
+                projection,
+            } => {
                 let rows: Vec<Vec<f64>> = window
                     .iter()
-                    .map(|row| level.features.pair_row(&row.features, row.payoffs()))
+                    .map(|row| projection.row(&row.features, row.payoffs()))
                     .collect();
                 let (means, differences): (Vec<f64>, Vec<f64>) = window
                     .iter()
@@ -592,12 +583,12 @@ impl Training {
                 let (level_fit, side_call_fit, calibration) = level.cross_fit_orthogonal(
                     &spans,
                     Labeled {
-                        name: ModelRole::Level.name(),
+                        name: ComponentRole::Level.name(),
                         rows: &rows,
                         labels: &means,
                     },
                     Labeled {
-                        name: ModelRole::SideCall.name(),
+                        name: ComponentRole::SideCall.name(),
                         rows: &rows,
                         labels: &differences,
                     },
@@ -616,50 +607,45 @@ impl Training {
                         margins,
                     ),
                 );
-                let stored = StoredLevel::Orthogonal {
-                    level: Box::new(self.stored(
-                        level,
-                        &level_fit,
-                        ModelRole::Level,
-                        None,
-                        None,
-                    )?),
+                let stored = StoredPrimary::Orthogonal {
+                    level: Box::new(self.stored(level, &level_fit, ModelKind::Level {})?),
                     side_call: Box::new(self.stored(
                         level,
                         &side_call_fit,
-                        ModelRole::SideCall,
-                        None,
-                        None,
+                        ModelKind::SideCall {},
                     )?),
                     calibration,
                 };
-                Ok(PairFit {
-                    pair: Pair::Orthogonal {
+                Ok(PrimaryFit {
+                    loaded: LoadedPrimary::Orthogonal {
+                        long: *long,
+                        short: *short,
                         level: ComponentModel::new(level_fit.model, level_fit.baseline),
                         side_call: ComponentModel::new(side_call_fit.model, side_call_fit.baseline),
                         calibration,
+                        projection: projection.clone(),
                     },
                     stored,
                 })
             }
-            Traded::One(side) => {
+            PrimaryRule::OneSide {
+                side,
+                margin,
+                projection,
+            } => {
+                let side = *side;
                 let rows: Vec<Vec<f64>> = window
                     .iter()
-                    .map(|row| {
-                        level
-                            .features
-                            .side_row(&row.features, row.payoffs().of(side))
-                    })
+                    .map(|row| projection.row(&row.features, row.payoffs()))
                     .collect();
                 let labels: Vec<f64> = window
                     .iter()
                     .map(|row| row.trade(side).realized())
                     .collect();
-                let role = ModelRole::of(side);
                 let (refit, line) = level.cross_fit_one(
                     &spans,
                     Labeled {
-                        name: role.name(),
+                        name: side.name(),
                         rows: &rows,
                         labels: &labels,
                     },
@@ -677,17 +663,16 @@ impl Training {
                         margins,
                     ),
                 );
-                let stored = StoredLevel::One(Box::new(self.stored(
-                    level,
-                    &refit,
-                    role,
-                    Some(ModelCalibration::Line(line)),
-                    None,
-                )?));
-                Ok(PairFit {
-                    pair: Pair::OneSide {
+                let stored = StoredPrimary::OneSide {
+                    side,
+                    model: Box::new(self.stored(level, &refit, ModelKind::one_side(side, line))?),
+                };
+                Ok(PrimaryFit {
+                    loaded: LoadedPrimary::OneSide {
                         side,
+                        margin: *margin,
                         model: LoadedModel::new(refit.model, line, refit.baseline),
+                        projection: projection.clone(),
                     },
                     stored,
                 })
@@ -695,9 +680,8 @@ impl Training {
         }
     }
 
-    /// Returns `refit`, the model of `role` of `level`, as published with its own `calibration`,
-    /// if it has one, and the time of the out-of-fold pair it learned from, if a meta, checked as a
-    /// reader checks it (`StoredModel::checked`).
+    /// Returns `refit`, the model of `kind` of `level`, checked as a reader checks it
+    /// (`StoredModel::checked`).
     ///
     /// # Errors
     ///
@@ -706,9 +690,7 @@ impl Training {
         &self,
         level: &Fitting,
         refit: &Refit,
-        role: ModelRole,
-        calibration: Option<ModelCalibration>,
-        out_of_fold: Option<Timestamp>,
+        kind: ModelKind,
     ) -> anyhow::Result<StoredModel> {
         let fingerprint = self.dataset.fingerprint().to_string();
         let stored = StoredModel {
@@ -716,11 +698,9 @@ impl Training {
                 fingerprint: fingerprint.clone(),
                 feature_names: level.feature_names.clone(),
                 target: self.target.clone(),
-                role,
+                kind,
                 learner: level.learner.clone(),
-                calibration,
                 baseline: refit.baseline,
-                out_of_fold,
                 probes: refit.probes.clone(),
             },
             model: refit.model.save()?,
@@ -732,18 +712,38 @@ impl Training {
     }
 }
 
-impl Fitting {
-    fn of(level: &ModelLevel) -> Self {
+impl PrimaryFitting {
+    fn of(level: &PrimaryLevel) -> Self {
         let config = level.config();
         Self {
-            label: config.label,
-            features: level.features().clone(),
-            feature_names: level.feature_names().to_vec(),
-            min_horizons: config.min_horizons,
-            learner: config.learner.clone(),
+            rule: level.rule().clone(),
+            window: config.window,
+            fitting: Fitting {
+                feature_names: level.feature_names().to_vec(),
+                min_horizons: config.min_horizons,
+                learner: config.learner.clone(),
+            },
         }
     }
+}
 
+impl MetaFitting {
+    fn of(level: &MetaLevel) -> Self {
+        let config = level.config();
+        Self {
+            margin: config.margin(),
+            projection: level.projection().clone(),
+            window: config.window,
+            fitting: Fitting {
+                feature_names: level.feature_names().to_vec(),
+                min_horizons: config.min_horizons,
+                learner: config.learner.clone(),
+            },
+        }
+    }
+}
+
+impl Fitting {
     /// Fits the model of `labeled` on its window, as `cross_fit` does, and its level line on its
     /// out-of-fold predictions and its labels (`Line::fit`).
     ///
@@ -1245,7 +1245,10 @@ mod tests {
         backtest::Commission,
         model::{
             blueprint::ModelBlueprint,
-            config::{Level, LevelConfig, Margins, ModelConfig, SideMargin},
+            config::{
+                Level, LevelConfig, Margins, MetaConfig, MetaLabel, ModelConfig, PrimaryConfig,
+                PrimaryLabel, SideMargin,
+            },
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::UNCHANGED,
@@ -1254,8 +1257,9 @@ mod tests {
                 LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig,
                 PerpetualObjective, RidgeConfig,
             },
+            projection::{MetaProjection, PairProjection},
             schedule::Retrain,
-            store::{LoadedLevel, ModelStore},
+            store::{ModelKind, ModelStore, StoredPrimary},
             targets::{
                 BracketSpec, Distance, Exit, Outcome as TargetOutcome, Outcomes, PerSide, Target,
                 TargetRow,
@@ -1313,36 +1317,29 @@ mod tests {
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .levels(Levels {
-                primary: level(
-                    24,
-                    NetR {
-                        margin: Margin::PerSide(Margins {
-                            long: Some(SideMargin::AtLeast(R::new(1.0))),
-                            short: Some(SideMargin::AtLeast(R::new(0.5))),
-                        }),
-                    },
+            .primary(primary_level(
+                24,
+                Margins::both(
+                    SideMargin::AtLeast(R::new(1.0)),
+                    SideMargin::AtLeast(R::new(0.5)),
                 ),
-                meta: None,
-            })
+            ))
             .build()
     }
 
-    /// A level labeled with the net R `rule`, its window `window` hours.
-    fn level(window: i64, rule: NetR) -> LevelConfig {
+    /// A primary level labeled with `margin`, its window `window` hours.
+    fn primary_level(window: i64, margin: Margins) -> PrimaryConfig {
         LevelConfig::builder()
-            .label(Label::NetR(rule))
+            .label(PrimaryLabel::NetR { margin })
             .window(SignedDuration::from_hours(window))
             .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }
 
-    fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
+    fn with_margins(config: ModelConfig, margin: Margins) -> ModelConfig {
         let mut config = config;
-        config.levels.primary.label = Label::NetR(NetR {
-            margin: Margin::PerSide(margins),
-        });
+        config.primary.label = PrimaryLabel::NetR { margin };
         config
     }
 
@@ -1437,11 +1434,11 @@ mod tests {
 
     /// The two-sided primary's level and side-call models and their calibration.
     fn pair_of(model_set: &StoredModelSet) -> (&StoredModel, &StoredModel, Ksplit) {
-        let StoredLevel::Orthogonal {
+        let StoredPrimary::Orthogonal {
             level,
             side_call,
             calibration,
-        } = &model_set.levels.primary
+        } = &model_set.primary
         else {
             panic!("{model_set:?}");
         };
@@ -1450,7 +1447,7 @@ mod tests {
 
     /// The one-sided primary's model.
     fn one_of(model_set: &StoredModelSet) -> &StoredModel {
-        let StoredLevel::One(model) = &model_set.levels.primary else {
+        let StoredPrimary::OneSide { model, .. } = &model_set.primary else {
             panic!("{model_set:?}");
         };
         model
@@ -1592,12 +1589,12 @@ mod tests {
         let (level, side_call, calibration) = pair_of(&model_set);
         assert_lines(calibration.level);
         assert_no_side_call(calibration.side_call, 0.42);
-        for (stored, mean) in [(level, 0.6), (side_call, 0.0)] {
-            assert_eq!(
-                stored.manifest.calibration, None,
-                "{:?}",
-                stored.manifest.role
-            );
+
+        for (stored, kind, mean) in [
+            (level, ModelKind::Level {}, 0.6),
+            (side_call, ModelKind::SideCall {}, 0.0),
+        ] {
+            assert_eq!(stored.manifest.kind, kind);
             let fake = LearnerConfig::Fake {}.load(&stored.model).unwrap();
 
             close(fake.predict(&pair_row(f64::NAN, &[])).unwrap(), mean);
@@ -1611,8 +1608,8 @@ mod tests {
     fn a_baseline_learner_on_drifting_labels_fits_no_slope_and_centers_on_its_window_difference() {
         let dir = tempfile::tempdir().unwrap();
         let mut baseline_config = config();
-        baseline_config.levels.primary.learner = LearnerConfig::Baseline {};
-        baseline_config.levels.primary.window = SignedDuration::from_hours(48);
+        baseline_config.primary.learner = LearnerConfig::Baseline {};
+        baseline_config.primary.window = SignedDuration::from_hours(48);
         let start = at("2026-01-06T00:00:00Z");
         let end = at("2026-01-08T00:00:00Z");
         let usd = Currency::USD();
@@ -1677,9 +1674,8 @@ mod tests {
     fn a_reversing_drift_over_the_window_preserves_the_side_calls_positive_slope() {
         let dir = tempfile::tempdir().unwrap();
         let mut lgbm_config = config();
-        lgbm_config.levels.primary.learner =
-            LearnerConfig::LightGbm(LightGbmConfig::builder().build());
-        lgbm_config.levels.primary.window = SignedDuration::from_hours(24 * 12);
+        lgbm_config.primary.learner = LearnerConfig::LightGbm(LightGbmConfig::builder().build());
+        lgbm_config.primary.window = SignedDuration::from_hours(24 * 12);
         let start = at("2026-01-01T00:00:00Z");
         let end = at("2026-01-13T00:00:00Z");
         let mut rng = fastrand::Rng::with_seed(42);
@@ -1751,7 +1747,7 @@ mod tests {
                 .into_iter()
                 .map(|mid| (pair_row(mid, &[]), mid))
                 .collect();
-            assert_eq!(probes, expected, "{:?}", stored.manifest.role);
+            assert_eq!(probes, expected, "{:?}", stored.manifest.kind);
         }
     }
 
@@ -1838,10 +1834,7 @@ mod tests {
     fn a_one_sided_strategy_calibrates_its_level_line_alone_on_its_sides_r() {
         let long_only = with_margins(
             config(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.5))),
-                short: None,
-            },
+            Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.5))),
         );
         let dir = tempfile::tempdir().unwrap();
         let t = at("2026-01-07T00:00:00Z");
@@ -1856,9 +1849,8 @@ mod tests {
         );
         let model_set = model_set(dir.path(), &long_only, t);
         let long = one_of(&model_set);
-        assert_eq!(long.manifest.role, ModelRole::Long);
-        let Some(ModelCalibration::Line(line)) = long.manifest.calibration else {
-            panic!("{:?}", long.manifest.calibration);
+        let ModelKind::Long { calibration: line } = long.manifest.kind else {
+            panic!("{:?}", long.manifest.kind);
         };
         assert_lines(line);
     }
@@ -1870,50 +1862,38 @@ mod tests {
     #[rstest]
     #[case::sides_tying_where_both_clear(
         LearnerConfig::Baseline {},
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.5))),
-            short: Some(SideMargin::AtLeast(R::new(0.5))),
-        },
+        Margins::both(
+            SideMargin::AtLeast(R::new(0.5)),
+            SideMargin::AtLeast(R::new(0.5)),
+        ),
         0
     )]
     #[case::the_side_clearing_alone(
         LearnerConfig::Baseline {},
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(1.0))),
-            short: Some(SideMargin::AtLeast(R::new(0.5))),
-        },
+        Margins::both(
+            SideMargin::AtLeast(R::new(1.0)),
+            SideMargin::AtLeast(R::new(0.5)),
+        ),
         5
     )]
     #[case::one_side_whose_mean_clears(
         LearnerConfig::Baseline {},
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.5))),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.5))),
         5
     )]
     #[case::one_side_whose_mean_falls_short(
         LearnerConfig::Baseline {},
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(1.0))),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::AtLeast(R::new(1.0))),
         0
     )]
     #[case::one_side_on_its_line(
         LearnerConfig::Fake {},
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.5))),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.5))),
         3
     )]
     #[case::one_side_of_any(
         LearnerConfig::Fake {},
-        Margins {
-            long: Some(SideMargin::Any),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::Any),
         5
     )]
     fn a_primarys_picks_are_its_windows_rows_whose_out_of_fold_expectation_its_margins_pick(
@@ -1923,7 +1903,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = with_margins(config(), margins);
-        config.levels.primary.learner = learner;
+        config.primary.learner = learner;
 
         let trained =
             training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
@@ -1951,10 +1931,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = with_margins(
             config(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(margin))),
-                short: Some(SideMargin::AtLeast(R::new(margin))),
-            },
+            Margins::both(
+                SideMargin::AtLeast(R::new(margin)),
+                SideMargin::AtLeast(R::new(margin)),
+            ),
         );
         let side_rows = vec![
             row_of("2026-01-06T06:00:00Z", vec![0.8], (true, false), hour()),
@@ -2065,9 +2045,12 @@ mod tests {
         let model_set = model_set(dir.path(), &config(), t);
         let (level, side_call, _) = pair_of(&model_set);
 
-        for (stored, role) in [(level, ModelRole::Level), (side_call, ModelRole::SideCall)] {
+        for (stored, kind) in [
+            (level, ModelKind::Level {}),
+            (side_call, ModelKind::SideCall {}),
+        ] {
             let manifest = &stored.manifest;
-            assert_eq!(manifest.role, role);
+            assert_eq!(manifest.kind, kind);
             assert_eq!(
                 manifest.feature_names,
                 [&["mid_0"][..], &PAIR_NAMES].concat()
@@ -2111,7 +2094,7 @@ mod tests {
     fn overlapping_window_rows_weight_the_published_models_and_their_baselines_in_each_sides_r() {
         let dir = tempfile::tempdir().unwrap();
         let mut baseline_config = config();
-        baseline_config.levels.primary.learner = LearnerConfig::Baseline {};
+        baseline_config.primary.learner = LearnerConfig::Baseline {};
         let t = at("2026-01-07T00:00:00Z");
         let row = |time, long_wins| {
             let mut row = row_of(time, vec![0.5], (long_wins, !long_wins), hour());
@@ -2134,27 +2117,29 @@ mod tests {
         let (level, side_call, _) = pair_of(&model_set);
 
         for (stored, expected) in [(level, 7.0 / 24.0), (side_call, 0.75)] {
-            let role = stored.manifest.role;
+            let kind = stored.manifest.kind;
             let baseline = stored.manifest.baseline;
             assert!(
                 (baseline - expected).abs() < 1e-12,
-                "{role:?}: {baseline} != {expected}"
+                "{kind:?}: {baseline} != {expected}"
             );
             let model = LearnerConfig::Baseline {}.load(&stored.model).unwrap();
             let prediction = model.predict(&pair_row(0.5, &[])).unwrap();
             assert!(
                 (prediction - expected).abs() < 1e-12,
-                "{role:?}: {prediction} != {expected}"
+                "{kind:?}: {prediction} != {expected}"
             );
         }
         let mut model_sets = models(dir.path(), &baseline_config).swap();
         let (_, loaded) = model_sets.at(t, &[t]).unwrap().unwrap();
-        let LoadedLevel::Pair { pair, .. } = &loaded.levels().primary else {
-            panic!("{loaded:?}");
-        };
+        let baselines: Vec<(Side, f64)> = loaded.primary().baselines().collect();
+        assert_eq!(baselines.len(), 2);
 
-        for (side, expected) in [(Side::Long, 2.0 / 3.0), (Side::Short, -1.0 / 12.0)] {
-            let baseline = pair.baseline(side);
+        for ((side, baseline), (expected_side, expected)) in baselines
+            .into_iter()
+            .zip([(Side::Long, 2.0 / 3.0), (Side::Short, -1.0 / 12.0)])
+        {
+            assert_eq!(side, expected_side);
             assert!(
                 (baseline - expected).abs() < 1e-12,
                 "{side:?}: {baseline} != {expected}"
@@ -2188,8 +2173,8 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
-        config.levels.primary.learner = learner;
-        config.levels.primary.window = SignedDuration::from_hours(96);
+        config.primary.learner = learner;
+        config.primary.window = SignedDuration::from_hours(96);
         config.target.spec = Target::builder()
             .limit(SignedDuration::from_mins(15))
             .atr(crate::model::targets::DEFAULT_ATR)
@@ -2246,10 +2231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let long_only = with_margins(
             config(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.5))),
-                short: None,
-            },
+            Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.5))),
         );
         let training = training(dir.path(), long_only.clone());
 
@@ -2260,7 +2242,10 @@ mod tests {
             "{trained:?}"
         );
         let model_set = model_set(dir.path(), &long_only, at("2026-01-07T00:00:00Z"));
-        assert_eq!(one_of(&model_set).manifest.role, ModelRole::Long);
+        assert!(matches!(
+            one_of(&model_set).manifest.kind,
+            ModelKind::Long { .. }
+        ));
     }
 
     #[rstest]
@@ -2286,7 +2271,7 @@ mod tests {
     fn a_fold_fitted_on_fewer_rows_than_the_minimum_once_purged_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut three = config();
-        three.levels.primary.min_horizons = 3;
+        three.primary.min_horizons = 3;
         let mut rows = rows();
         rows[3].settled_at = UnixNanos::from(at("2026-01-06T15:30:00Z"));
         let window_horizons = Spans::new(rows[1..6].iter().map(|row| Span {
@@ -2341,7 +2326,7 @@ mod tests {
     fn a_fold_holding_fewer_horizons_than_the_minimum_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut four = config();
-        four.levels.primary.min_horizons = 4;
+        four.primary.min_horizons = 4;
         let both = |time, wins| row_of(time, vec![0.5], (wins, wins), hour());
         let overlapping = vec![
             both("2026-01-06T08:00:00Z", true),
@@ -2573,12 +2558,16 @@ mod tests {
 
     fn with_meta(window: i64) -> ModelConfig {
         let mut config = config();
-        config.levels.meta = Some(level(
-            window,
-            NetR {
-                margin: Margin::Single(R::new(0.5)),
-            },
-        ));
+        config.meta = Some(
+            MetaConfig::builder()
+                .label(MetaLabel::NetR {
+                    margin: R::new(0.5),
+                })
+                .window(SignedDuration::from_hours(window))
+                .min_horizons(1)
+                .learner(LearnerConfig::Fake {})
+                .build(),
+        );
         config
     }
 
@@ -2592,48 +2581,51 @@ mod tests {
         (level, side_call): (f64, f64),
     ) {
         let fingerprint = blueprint(config.clone()).fingerprint().unwrap().to_string();
-        let baseline = |names: Vec<String>, role, calibration, r| {
+        let baseline = |names: Vec<String>, kind, r| {
             let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r]).unwrap();
             let model = LearnerConfig::Baseline {}.fit(&set).unwrap();
             StoredModel {
                 manifest: ModelManifest {
                     fingerprint: fingerprint.clone(),
                     feature_names: names,
-                    calibration,
                     target: config.target.clone(),
-                    role,
+                    kind,
                     learner: LearnerConfig::Baseline {},
                     baseline: r,
-                    out_of_fold: None,
                     probes: vec![],
                 },
                 model: model.save().unwrap(),
             }
         };
-        let names = features()
-            .level(Level::Primary)
-            .pair_names(&config.target.payoff_names());
-        let meta = config.levels.meta.as_ref().map(|_| {
-            StoredLevel::One(Box::new(baseline(
-                features()
-                    .level(Level::Meta)
-                    .meta_names(&config.target.payoff_names()),
-                ModelRole::Meta,
-                Some(ModelCalibration::Centered(UNCHANGED.side_call)),
+        let names = PairProjection::new(
+            features().level(Level::Primary),
+            &config.target.payoff_names(),
+        )
+        .names()
+        .to_vec();
+        let meta = config.meta.as_ref().map(|meta| {
+            let meta_names =
+                MetaProjection::new(features().level(Level::Meta), &config.target.payoff_names())
+                    .names()
+                    .to_vec();
+            Box::new(baseline(
+                meta_names,
+                ModelKind::Meta {
+                    calibration: UNCHANGED.side_call,
+                    out_of_fold: at(valid_from) - meta.window,
+                },
                 0.0,
-            )))
+            ))
         });
         models(dir, config)
             .publish(&StoredModelSet {
                 valid_from: at(valid_from),
-                levels: Levels {
-                    primary: StoredLevel::Orthogonal {
-                        level: Box::new(baseline(names.clone(), ModelRole::Level, None, level)),
-                        side_call: Box::new(baseline(names, ModelRole::SideCall, None, side_call)),
-                        calibration: UNCHANGED,
-                    },
-                    meta,
+                primary: StoredPrimary::Orthogonal {
+                    level: Box::new(baseline(names.clone(), ModelKind::Level {}, level)),
+                    side_call: Box::new(baseline(names, ModelKind::SideCall {}, side_call)),
+                    calibration: UNCHANGED,
                 },
+                meta,
             })
             .unwrap();
     }
@@ -2686,9 +2678,7 @@ mod tests {
     }
 
     fn meta_of_the_eighth(models: &ModelStore) -> StoredModel {
-        let Some(StoredLevel::One(meta)) =
-            models.read(at("2026-01-08T00:00:00Z")).unwrap().levels.meta
-        else {
+        let Some(meta) = models.read(at("2026-01-08T00:00:00Z")).unwrap().meta else {
             panic!("no meta");
         };
         *meta
@@ -2755,9 +2745,11 @@ mod tests {
             ]
             .concat()
         );
-        assert_eq!(meta.manifest.role, ModelRole::Meta);
-        let Some(ModelCalibration::Centered(slope)) = meta.manifest.calibration else {
-            panic!("{:?}", meta.manifest.calibration);
+        let ModelKind::Meta {
+            calibration: slope, ..
+        } = meta.manifest.kind
+        else {
+            panic!("{:?}", meta.manifest.kind);
         };
         close(slope.center, META_SLOPE.center);
         close(slope.scale, META_SLOPE.scale);
@@ -2793,13 +2785,14 @@ mod tests {
     fn a_baseline_meta_fits_a_slope_of_nought() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = day_meta();
-        config.levels.meta.as_mut().unwrap().learner = LearnerConfig::Baseline {};
+        config.meta.as_mut().unwrap().learner = LearnerConfig::Baseline {};
 
         let (models, trained, _) = at_the_eighth(dir.path(), config, two_days());
 
         assert!(trained.succeeded(), "{trained:?}");
-        let Some(ModelCalibration::Centered(slope)) =
-            meta_of_the_eighth(&models).manifest.calibration
+        let ModelKind::Meta {
+            calibration: slope, ..
+        } = meta_of_the_eighth(&models).manifest.kind
         else {
             panic!("no centered slope");
         };
@@ -2823,11 +2816,11 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = day_meta();
-        let meta = config.levels.meta.as_mut().unwrap();
+        let meta = config.meta.as_mut().unwrap();
         meta.learner = learner;
-        meta.label = Label::NetR(NetR {
-            margin: Margin::Single(R::new(margin)),
-        });
+        meta.label = MetaLabel::NetR {
+            margin: R::new(margin),
+        };
 
         let (_, trained, _) = at_the_eighth(dir.path(), config, two_days());
 
@@ -2911,12 +2904,12 @@ mod tests {
         let (primary, meta) = levels_trained_with(MID_1.meta());
 
         for model in &primary {
-            let role = model.manifest.role;
+            let kind = model.manifest.kind;
             assert_eq!(
                 model.manifest.feature_names,
                 [&["mid_0"][..], &PAIR_NAMES].concat()
             );
-            assert_eq!(probe_rows(model), pair_probes(&[]), "{role:?}");
+            assert_eq!(probe_rows(model), pair_probes(&[]), "{kind:?}");
         }
         assert_eq!(
             meta.manifest.feature_names,
@@ -2948,12 +2941,12 @@ mod tests {
         let (primary, meta) = levels_trained_with(MID_1.primary());
 
         for model in &primary {
-            let role = model.manifest.role;
+            let kind = model.manifest.kind;
             assert_eq!(
                 model.manifest.feature_names,
                 [&["mid_0", "mid_1"][..], &PAIR_NAMES].concat()
             );
-            assert_eq!(probe_rows(model), pair_probes(&[9.0]), "{role:?}");
+            assert_eq!(probe_rows(model), pair_probes(&[9.0]), "{kind:?}");
         }
         assert_eq!(
             meta.manifest.feature_names,
@@ -3000,15 +2993,15 @@ mod tests {
         assert_no_side_call(calibration.side_call, 0.465);
 
         for stored in [level, side_call] {
-            let role = stored.manifest.role;
+            let kind = stored.manifest.kind;
             let probes: Vec<f64> = stored.manifest.probes.iter().map(|p| p.row[0]).collect();
-            assert_eq!(probes, [0.49, 0.44, 0.44, 0.49], "{role:?}");
-            assert_eq!(stored.manifest.out_of_fold, None, "{role:?}");
+            assert_eq!(probes, [0.49, 0.44, 0.44, 0.49], "{kind:?}");
+            assert!(matches!(kind, ModelKind::Level {} | ModelKind::SideCall {}));
         }
-        assert_eq!(
-            meta_of_the_eighth(&models).manifest.out_of_fold,
-            Some(at("2026-01-07T00:00:00Z"))
-        );
+        let ModelKind::Meta { out_of_fold, .. } = meta_of_the_eighth(&models).manifest.kind else {
+            panic!("not a meta");
+        };
+        assert_eq!(out_of_fold, at("2026-01-07T00:00:00Z"));
     }
 
     /// The files under the one publish directory of the model set `valid_from`, relative to it.
@@ -3088,7 +3081,7 @@ mod tests {
     fn an_out_of_fold_pairs_fold_of_fewer_rows_than_the_sides_minimum_fails_the_train_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut five = day_meta();
-        five.levels.primary.min_horizons = 5;
+        five.primary.min_horizons = 5;
         let short = |time, wins| row_of(time, vec![0.6], (wins, wins), hour());
         let mut rows = two_days();
         rows.extend([
@@ -3153,10 +3146,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = with_margins(
             day_meta(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(2.0))),
-                short: Some(SideMargin::AtLeast(R::new(1.0))),
-            },
+            Margins::both(
+                SideMargin::AtLeast(R::new(2.0)),
+                SideMargin::AtLeast(R::new(1.0)),
+            ),
         );
         config.target.spec = Target::builder()
             .limit(SignedDuration::from_hours(1))
@@ -3179,10 +3172,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let long_only = with_margins(
             day_meta(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.0))),
-                short: None,
-            },
+            Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.0))),
         );
 
         let (models, _, _) = at_the_eighth(dir.path(), long_only, two_days());
@@ -3204,13 +3194,12 @@ mod tests {
     #[rstest]
     fn a_metas_out_of_fold_prediction_that_is_no_finite_number_fails_its_fit() {
         let level = Fitting {
-            label: Label::NetR(NetR {
-                margin: Margin::Single(R::new(0.5)),
-            }),
-            features: features().level(Level::Meta),
-            feature_names: features()
-                .level(Level::Meta)
-                .meta_names(&config().target.payoff_names()),
+            feature_names: MetaProjection::new(
+                features().level(Level::Meta),
+                &config().target.payoff_names(),
+            )
+            .names()
+            .to_vec(),
             min_horizons: 1,
             learner: LearnerConfig::Fake {},
         };

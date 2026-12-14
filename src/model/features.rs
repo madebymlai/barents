@@ -77,17 +77,9 @@
 //! dataset row holds.
 //!
 //! A feature is read by both model levels, unless its declaration names one alone
-//! (`Declared::primary`, `Declared::meta`). A level reads the
-//! features of both levels and its own, in the order of the names (`level`, a `LevelFeatures`).
-//! Its rows are those features, then its label's rule's extras:
-//! - A one-sided primary's side model reads them, then its side's payoff features
-//!   (`LevelFeatures::side_names`, `LevelFeatures::side_row`).
-//! - A two-sided primary's level and side-call models read them, then the mean of the sides'
-//!   payoff features, then the long's less the short's (`LevelFeatures::pair_names`,
-//!   `LevelFeatures::pair_row`).
-//! - A filtering meta model reads them, then the picked side's payoff features, then the side
-//!   picked, the side call's z-score signed by it and the level's z-score
-//!   (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
+//! (`Declared::primary`, `Declared::meta`). A level reads the features of both levels and its own,
+//! in the order of the names (`level`, a `LevelFeatures`). `model::projection` builds each rule's
+//! model input rows and names from it.
 //!
 //! The set does not know the model's levels. The blueprint refuses a feature of the meta alone in
 //! a model with no meta (`only`, `blueprint::ModelBlueprint::new`). The event filter has no level:
@@ -160,12 +152,7 @@ use nautilus_model::{
 };
 use sha2::{Digest, Sha256};
 
-use super::{
-    calibration::Expected,
-    config::Level,
-    deciding::Picked,
-    targets::{BracketWidth, PerSide, Side},
-};
+use super::{config::Level, targets::BracketWidth};
 use crate::{
     option_series::{OptionSeries, Rotation, SetChange},
     rolls::{Transition, front},
@@ -184,37 +171,8 @@ pub use event_times::EventTimes;
 pub use last_value::{LastValue, LastValueArgs, ReadCustom};
 pub use tick_rule::TickRule;
 
-/// The names of the last values of a filtering meta model's rows (`picked_values`).
-pub const PICKED_FEATURES: [&str; 3] = ["picked_side", "signed_side_call_z", "level_z"];
-
-/// The values of `PICKED_FEATURES` for `picked`, of side `s`, 1 a buy and -1 a sell, and the
-/// primary's standardized signals: `s`, the side call's z-score signed by `s` (`s * side_call_z`),
-/// and the level's z-score (`level_z`).
-///
-/// The primary's signals are standardized on each primary's own calibration window rather than
-/// multiplied by its shrunk calibration slope `beta`, so a meta trained on an out-of-fold primary
-/// and evaluated beside a freshly refit primary sees the same feature scale across retrains.
-/// `side_call_z` is positive where the long is favored, so `s * side_call_z` is positive where the
-/// side picked is. A one-sided primary has `side_call_z = 0` and carries its conviction in
-/// `level_z`.
-fn picked_values(picked: Picked) -> [f64; 3] {
-    let side = match picked.side {
-        Side::Long => 1.0,
-        Side::Short => -1.0,
-    };
-    let Expected {
-        level_z,
-        side_call_z,
-        ..
-    } = picked.expected;
-    [side, side * side_call_z, level_z]
-}
-
 /// The features one model level reads (`FeatureSet::level`): those of both levels and its own, in
 /// the order of the set's.
-///
-/// It turns a decision's features, a value for each of the set's, into its level's rows. Each row
-/// holds the level's features, then its label's rule's extras.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LevelFeatures {
     /// The place of each of its features among the set's.
@@ -229,84 +187,15 @@ impl LevelFeatures {
         &self.names
     }
 
+    /// Iterates over the values of its features from `features`, a value for each of the set's.
+    pub fn values<'a>(&'a self, features: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+        self.positions.iter().map(|&i| features[i])
+    }
+
     /// The values of its features, of `features`, a value for each of the set's.
     #[must_use]
     pub fn row(&self, features: &[f64]) -> Vec<f64> {
-        self.positions.iter().map(|&i| features[i]).collect()
-    }
-
-    /// The names of a side model's features: its own, then the target's `payoff` names.
-    #[must_use]
-    pub fn side_names(&self, payoff: &[String]) -> Vec<String> {
-        self.names.iter().chain(payoff).cloned().collect()
-    }
-
-    /// A side model's row: its features of the decision's `features`, then the side's `payoff`
-    /// features.
-    #[must_use]
-    pub fn side_row(&self, features: &[f64], payoff: &[f64]) -> Vec<f64> {
-        self.row(features)
-            .into_iter()
-            .chain(payoff.iter().copied())
-            .collect()
-    }
-
-    /// The names of a pair model's features: its own, then `mean_<p>` for each of the target's
-    /// `payoff` names `p`, then `diff_<p>` for each.
-    #[must_use]
-    pub fn pair_names(&self, payoff: &[String]) -> Vec<String> {
-        let prefixed = |prefix: &'static str| payoff.iter().map(move |p| format!("{prefix}_{p}"));
-        self.names
-            .iter()
-            .cloned()
-            .chain(prefixed("mean"))
-            .chain(prefixed("diff"))
-            .collect()
-    }
-
-    /// A pair model's row: its features of the decision's `features`, then the mean of the sides'
-    /// `payoffs`, `(long + short) / 2`, column by column, then the long's less the short's.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the sides' payoffs differ in width.
-    #[must_use]
-    pub fn pair_row(&self, features: &[f64], payoffs: PerSide<&[f64]>) -> Vec<f64> {
-        let PerSide { long, short } = payoffs;
-        assert_eq!(
-            long.len(),
-            short.len(),
-            "a payoff of each side's width, the long's {long:?} and the short's {short:?}"
-        );
-        let columns = || long.iter().zip(short);
-        self.row(features)
-            .into_iter()
-            .chain(columns().map(|(long, short)| 0.5 * (long + short)))
-            .chain(columns().map(|(long, short)| long - short))
-            .collect()
-    }
-
-    /// The names of a filtering meta model's features: its own, then the target's `payoff` names,
-    /// then `PICKED_FEATURES`.
-    #[must_use]
-    pub fn meta_names(&self, payoff: &[String]) -> Vec<String> {
-        self.side_names(payoff)
-            .into_iter()
-            .chain(PICKED_FEATURES.map(String::from))
-            .collect()
-    }
-
-    /// A filtering meta model's row: its features of the decision's `features`, then the `picked`
-    /// side's features of each side's `payoffs`, then `PICKED_FEATURES` of `picked`.
-    ///
-    /// It is the one row of a meta, whether it decides, learns from the out-of-fold pair's picks
-    /// or is scored.
-    #[must_use]
-    pub fn meta_row(&self, features: &[f64], payoffs: PerSide<&[f64]>, picked: Picked) -> Vec<f64> {
-        self.side_row(features, payoffs.of(picked.side))
-            .into_iter()
-            .chain(picked_values(picked))
-            .collect()
+        self.values(features).collect()
     }
 }
 
@@ -1541,13 +1430,12 @@ mod tests {
     use super::{testing::BOOK, *};
     use crate::{
         model::{
-            calibration::Expected,
             config,
             decide::DecisionRule,
             targets::{BracketSpec, Distance, Target, TargetConfig},
         },
         option_series::OptionSeries,
-        strategy::{AtrArgs, EmaArgs, Series, requirements::DataRequirements, risk::R},
+        strategy::{AtrArgs, EmaArgs, Series, requirements::DataRequirements},
     };
 
     const AUD: &str = "AUD/USD.SIM";
@@ -3359,156 +3247,6 @@ mod tests {
                 "{level:?}"
             );
         }
-    }
-
-    #[rstest]
-    fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
-        let primary = by_level().level(config::Level::Primary);
-
-        assert_eq!(
-            primary.side_names(&["stop_loss_r".to_string()]),
-            [
-                "QuoteTick of GBP/USD.SIM:last",
-                "QuoteTick of EUR/USD.SIM:last",
-                "stop_loss_r"
-            ]
-        );
-        assert_eq!(primary.side_row(&[0.7, 0.9, 1.1], &[2.0]), [0.9, 1.1, 2.0]);
-    }
-
-    #[rstest]
-    #[case::a_bracket(
-    &["take_profit_r", "stop_loss_r", "spread_r", "commission_r"],
-    &[
-        "mean_take_profit_r",
-        "mean_stop_loss_r",
-        "mean_spread_r",
-        "mean_commission_r",
-        "diff_take_profit_r",
-        "diff_stop_loss_r",
-        "diff_spread_r",
-        "diff_commission_r",
-    ]
-)]
-    #[case::a_time_only_target(
-    &["spread_r", "commission_r"],
-    &["mean_spread_r", "mean_commission_r", "diff_spread_r", "diff_commission_r"]
-)]
-    fn a_pair_models_names_are_its_levels_features_then_each_payoffs_mean_then_its_difference(
-        #[case] payoff_names: &[&str],
-        #[case] pair_payoff_names: &[&str],
-    ) {
-        let primary = by_level().level(config::Level::Primary);
-        let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
-
-        let names = primary.pair_names(&payoff_names);
-
-        assert_eq!(
-            names,
-            [
-                &[
-                    "QuoteTick of GBP/USD.SIM:last",
-                    "QuoteTick of EUR/USD.SIM:last"
-                ][..],
-                pair_payoff_names,
-            ]
-            .concat()
-        );
-    }
-
-    /// The long's bracket is 1.5R and 2R, the short's 1.25R and 2.5R, both spread 0.125R, and the
-    /// commission 0.25R and 0.5R: their means 1.375, 2.25, 0.125 and 0.375, and the long's less the
-    /// short's 0.25, -0.5, 0 and -0.25.
-    #[rstest]
-    fn a_pair_models_row_is_its_levels_features_then_the_sides_mean_payoffs_then_their_differences()
-    {
-        let primary = by_level().level(config::Level::Primary);
-        let payoffs = PerSide {
-            long: &[1.5, 2.0, 0.125, 0.25][..],
-            short: &[1.25, 2.5, 0.125, 0.5][..],
-        };
-
-        let row = primary.pair_row(&[0.7, 0.9, 1.1], payoffs);
-
-        assert_eq!(
-            row,
-            [0.9, 1.1, 1.375, 2.25, 0.125, 0.375, 0.25, -0.5, 0.0, -0.25]
-        );
-    }
-
-    #[rstest]
-    #[should_panic(expected = "a payoff of each side's width")]
-    fn a_pair_models_row_of_sides_of_other_payoff_widths_is_refused() {
-        let primary = by_level().level(config::Level::Primary);
-        let payoffs = PerSide {
-            long: &[1.5, 2.0][..],
-            short: &[1.25][..],
-        };
-
-        let _ = primary.pair_row(&[0.7, 0.9, 1.1], payoffs);
-    }
-
-    /// A bracket's payoff is its take-profit and stop in R, its spread and its commission, a time-only
-    /// target's its spread and its commission.
-    #[rstest]
-    #[case::a_bracket(&["take_profit_r", "stop_loss_r", "spread_r", "commission_r"])]
-    #[case::a_time_only_target(&["spread_r", "commission_r"])]
-    fn a_filtering_metas_names_are_its_levels_features_then_the_payoffs_then_the_picked_features(
-        #[case] payoff_names: &[&str],
-    ) {
-        let meta = by_level().level(config::Level::Meta);
-        let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
-
-        let names = meta.meta_names(&payoff_names);
-
-        assert_eq!(
-            names,
-            [
-                &[
-                    "QuoteTick of AUD/USD.SIM:last",
-                    "QuoteTick of GBP/USD.SIM:last"
-                ][..],
-                &payoff_names.iter().map(String::as_str).collect::<Vec<_>>(),
-                &["picked_side", "signed_side_call_z", "level_z"],
-            ]
-            .concat()
-        );
-    }
-
-    /// A pick of standardized level `level_z = 0.25`. Two-sided, `side_call_z` is `1.5` towards the
-    /// long or `-1.5` towards the short, so `signed_side_call_z` is `1.5` for either side; one-sided,
-    /// `side_call_z = 0`.
-    #[rstest]
-    #[case::a_long(Side::Long, 1.5, 0.5, &[1.5, 2.0, 0.125, 0.25], &[1.0, 1.5, 0.25])]
-    #[case::a_short(Side::Short, -1.5, 0.5, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 1.5, 0.25])]
-    #[case::a_one_sided_long(Side::Long, 0.0, 0.25, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.0, 0.25])]
-    #[case::a_one_sided_short(Side::Short, 0.0, 0.25, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.0, 0.25])]
-    fn a_filtering_metas_row_is_its_features_the_picked_sides_payoff_and_its_signed_expectations(
-        #[case] side: Side,
-        #[case] side_call_z: f64,
-        #[case] expected_r: f64,
-        #[case] payoff: &[f64],
-        #[case] picked_values: &[f64],
-    ) {
-        let meta = by_level().level(config::Level::Meta);
-        let picked = Picked {
-            side,
-            expected_r: R::new(expected_r),
-            expected: Expected {
-                level: 0.25,
-                side_call: 0.5,
-                level_z: 0.25,
-                side_call_z,
-            },
-        };
-        let payoffs = PerSide {
-            long: &[1.5, 2.0, 0.125, 0.25][..],
-            short: &[1.25, 2.5, 0.125, 0.5][..],
-        };
-
-        let row = meta.meta_row(&[0.7, 0.9, 1.1], payoffs, picked);
-
-        assert_eq!(row, [&[0.7, 0.9][..], payoff, picked_values].concat());
     }
 
     #[rstest]

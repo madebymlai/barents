@@ -2585,7 +2585,7 @@ mod tests {
                 model.decision,
                 DecisionRule::Every(SignedDuration::from_hours(1))
             );
-            assert_eq!(model.levels.primary.learner, LearnerConfig::Baseline {});
+            assert_eq!(model.primary.learner, LearnerConfig::Baseline {});
         }
 
         #[rstest]

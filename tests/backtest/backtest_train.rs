@@ -13,12 +13,11 @@ use std::{path::Path, rc::Rc};
 
 use barents::{
     model::{
-        config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
-        },
+        config::{Level, LevelConfig, Margins, ModelConfig, PrimaryLabel, SideMargin},
         features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
-        store::{ModelRole, StoredLevel, StoredModelSet},
+        projection::PairProjection,
+        store::{ModelKind, StoredModelSet, StoredPrimary},
         train::{Outcome, Training},
     },
     strategy::{Declared, IndicatorArgs, Series, risk::R},
@@ -106,14 +105,14 @@ fn config() -> ModelConfig {
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .levels(Levels {
-            primary: LevelConfig::builder()
-                .label(Label::NetR(NetR {
-                    margin: Margin::PerSide(Margins {
-                        long: Some(SideMargin::AtLeast(R::new(0.0))),
-                        short: Some(SideMargin::AtLeast(R::new(0.0))),
-                    }),
-                }))
+        .primary(
+            LevelConfig::builder()
+                .label(PrimaryLabel::NetR {
+                    margin: Margins::both(
+                        SideMargin::AtLeast(R::new(0.0)),
+                        SideMargin::AtLeast(R::new(0.0)),
+                    ),
+                })
                 .window(SignedDuration::from_hours(70))
                 .min_horizons(5)
                 .learner(LearnerConfig::LightGbm(
@@ -122,8 +121,7 @@ fn config() -> ModelConfig {
                         .build(),
                 ))
                 .build(),
-            meta: None,
-        })
+        )
         .build()
 }
 
@@ -180,31 +178,33 @@ fn train_at_t_publishes_a_level_and_a_side_call_model_whose_probes_reload_to_ide
 
     // Both models read the strategy's features, then the mean of the sides' bracket payoff
     // features, then the long's less the short's
-    let names = features()
-        .level(Level::Primary)
-        .pair_names(&target().payoff_names());
+    let names = PairProjection::new(features().level(Level::Primary), &target().payoff_names())
+        .names()
+        .to_vec();
     let model_set = model_set(models.path(), t());
     assert_eq!(model_set.valid_from, t());
-    let StoredLevel::Orthogonal {
+    let StoredPrimary::Orthogonal {
         level, side_call, ..
-    } = model_set.levels.primary
+    } = model_set.primary
     else {
-        panic!("{:?}", model_set.levels.primary);
+        panic!("{:?}", model_set.primary);
     };
-    assert_eq!(model_set.levels.meta, None);
-    for (role, stored) in [(ModelRole::Level, level), (ModelRole::SideCall, side_call)] {
-        assert_eq!(stored.manifest.role, role);
-        assert_eq!(stored.manifest.calibration, None, "{role:?}");
+    assert_eq!(model_set.meta, None);
+    for (kind, stored) in [
+        (ModelKind::Level {}, level),
+        (ModelKind::SideCall {}, side_call),
+    ] {
+        assert_eq!(stored.manifest.kind, kind);
         assert_eq!(
             (&stored.manifest.feature_names, &stored.manifest.fingerprint),
             (&names, &fingerprint),
-            "{role:?}"
+            "{kind:?}"
         );
         let model = stored
             .manifest
             .learner
             .load(&stored.model)
-            .unwrap_or_else(|e| panic!("{role:?}: {e:#}"));
+            .unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
         assert!(!stored.manifest.probes.is_empty());
         for probe in &stored.manifest.probes {
             assert_eq!(

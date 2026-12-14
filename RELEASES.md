@@ -2,6 +2,10 @@
 
 Released on TBD (UTC).
 
+### Breaking Changes
+
+- Changed `store::VERSION` to 20 and typed primary/meta configs, `ModelKind`, `StoredPrimary`, and `model::projection`; retrain models and update callers
+
 ---
 
 # Barents 0.4.0

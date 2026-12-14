@@ -8,7 +8,7 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use barents::{
     model::{
-        config::{Margin, ModelConfig, NetR},
+        config::ModelConfig,
         dataset::DatasetRow,
         features::{Feature, FeatureSet, Fingerprint},
         targets::{BracketSpec, Distance, Target, TargetConfig},
@@ -31,8 +31,8 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        Lcg, MID, blueprint, config, features, level, mid_tables, replay, replay_of, replay_on,
-        target, walk,
+        Lcg, MID, blueprint, config, features, meta_level, mid_tables, replay, replay_of,
+        replay_on, target, walk,
     },
     features::{SmaArgs, tables},
     ic,
@@ -107,12 +107,7 @@ fn mid_and(mean_2: Declared<SmaArgs>) -> Rc<FeatureSet> {
 /// `config` with a filtering meta from 0R, so a feature may be the meta's alone.
 fn with_meta() -> ModelConfig {
     let mut config = config();
-    config.levels.meta = Some(level(
-        SignedDuration::from_hours(46),
-        NetR {
-            margin: Margin::Single(R::new(0.0)),
-        },
-    ));
+    config.meta = Some(meta_level(SignedDuration::from_hours(46), R::new(0.0)));
     config
 }
 
