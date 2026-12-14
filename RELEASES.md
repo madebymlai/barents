@@ -1,3 +1,9 @@
+# Barents 0.5.0
+
+Released on TBD (UTC).
+
+---
+
 # Barents 0.4.0
 
 Released on 2026-12-14 (UTC).
