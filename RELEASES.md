@@ -4,6 +4,7 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed `catalog::NodeClient` to take `book_depth: Option<NonZeroUsize>` and moved `venues::ib::option_venues` to `venues::option_venues`; update callers
 - Changed `Backtest` to hold `DataRequirements`, folded `run_after_warmup` into `run`, and rejected non-zero warmup in `run_dataset`; update `Backtest` callers
 - Changed `Dataset` and `Training` replay hooks to take `ReplaySpan`, removing `warmup` getters; read `span.deciding_from` or call `dataset::replay`
 - Removed `model::reads` and the `trade_size` TOML hint; drop `Part::reads` overrides on model strategies and migrate `trade_size` to `[trade].risk`
@@ -11,7 +12,12 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `venues::fill_history` and `venues::live_clients` to check `serves_options` before reading credentials or connecting
 - Fixed `StandardConfig::load` and `validate` to reject meta-only features when `[model.meta]` is absent and build `Part::features` once
+
+### Internal Improvements
+
+- Improved `venues::Row` to own option routing and Databento fills, removing upward routing imports from `catalog`, `ib`, `lse`, and `okx`
 
 ---
 

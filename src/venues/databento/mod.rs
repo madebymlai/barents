@@ -421,6 +421,7 @@ impl DatabentoHistory {
         NodeClient {
             factory: Box::new(DatabentoDataClientFactory::new()),
             config: Box::new(self.config.clone()),
+            book_depth: None,
         }
     }
 }
@@ -1362,5 +1363,255 @@ mod tests {
             .map(|call| call.param("dataset").map(ToString::to_string))
             .collect();
         assert_eq!(datasets, [Some("GLBX.MDP3".to_string())]);
+    }
+
+    mod option_definition_files {
+        use std::{num::NonZeroUsize, path::Path};
+
+        use ::lse::testing::{OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500};
+        use jiff::Timestamp;
+        use nautilus_model::{
+            data::NautilusDataType, identifiers::InstrumentId, instruments::Instrument,
+        };
+        use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
+        use rstest::rstest;
+
+        use super::{
+            super::{DatabentoHistory, DefinitionFiles},
+            testing::{GLBX_RANGE_26_NOVEMBER_NOON, GLBX_RANGE_27_NOVEMBER, MockDatabento},
+        };
+        use crate::{
+            option_series::{OptionProduct, OptionSeries},
+            strategy::requirements::DataRequirements,
+        };
+
+        fn november(time: &str) -> Timestamp {
+            format!("2026-11-{time}Z").parse().unwrap()
+        }
+
+        fn gold_options_on_the_25th() -> DataRequirements {
+            DataRequirements {
+                options: vec![
+                    OptionSeries::new(
+                        NautilusDataType::TradeTick,
+                        InstrumentId::from("GC.XCEC"),
+                        vec![
+                            OptionProduct::new("OG").unwrap(),
+                            OptionProduct::new("OG3").unwrap(),
+                        ],
+                        NonZeroUsize::MIN,
+                    )
+                    .unwrap(),
+                ],
+                ..Default::default()
+            }
+        }
+
+        fn option_definitions(dir: &Path) -> Vec<String> {
+            let mut ids: Vec<String> = ParquetDataCatalog::new(dir, None, None, None, None)
+                .instruments(None, None, None)
+                .unwrap()
+                .into_iter()
+                .map(|instrument| instrument.id().to_string())
+                .collect();
+            ids.sort();
+            ids
+        }
+        /// Runs the definitions step of a fill of gold's options over `window` into the catalog at
+        /// `dir`, as `venues::fill_history` runs it before the node, and returns the product and day
+        /// each definition ask named, its start in nanoseconds.
+        fn define_gold_options(
+            dir: &Path,
+            databento: &MockDatabento,
+            window: (Timestamp, Timestamp),
+        ) -> Vec<(String, String)> {
+            let (defined, asked) = try_define_gold_options(dir, databento, window);
+            defined.unwrap();
+            asked
+        }
+
+        /// Runs `define_gold_options`' step, returning whether it succeeded beside the asks it made.
+        fn try_define_gold_options(
+            dir: &Path,
+            databento: &MockDatabento,
+            window: (Timestamp, Timestamp),
+        ) -> (anyhow::Result<()>, Vec<(String, String)>) {
+            let mut catalog = ParquetDataCatalog::new(dir, None, None, None, None);
+            let history =
+                DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), databento.url())
+                    .unwrap();
+            let before = databento.calls().len();
+            let defined = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(crate::venues::option_slices(
+                    &mut catalog,
+                    &DefinitionFiles::of_catalog(dir),
+                    &gold_options_on_the_25th(),
+                    window,
+                    &history,
+                ))
+                .map(|_| ());
+            let asked = databento.calls()[before..]
+                .iter()
+                .filter(|call| call.param("schema") == Some("definition"))
+                .map(|call| {
+                    (
+                        call.param("symbols").unwrap().to_string(),
+                        call.param("start").unwrap().to_string(),
+                    )
+                })
+                .collect();
+            (defined, asked)
+        }
+
+        const THE_24TH: &str = "1795478400000000000";
+        const THE_25TH: &str = "1795564800000000000";
+        const THE_26TH: &str = "1795651200000000000";
+
+        fn of_both_products(days: &[&str]) -> Vec<(String, String)> {
+            days.iter()
+                .flat_map(|day| {
+                    ["OG.OPT", "OG3.OPT"].map(|parent| (parent.to_string(), day.to_string()))
+                })
+                .collect()
+        }
+
+        fn the_25th() -> (Timestamp, Timestamp) {
+            (november("25T00:00:00"), november("25T23:59:59.999999999"))
+        }
+
+        /// The catalog's definitions stamped in each day asked are the record of it: Tuesday the
+        /// 24th, the last weekday before the window, and the 25th, each defined by Databento.
+        #[rstest]
+        fn a_second_definitions_fill_over_the_same_window_asks_databento_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+            let first = define_gold_options(dir.path(), &databento, the_25th());
+            let second = define_gold_options(dir.path(), &databento, the_25th());
+
+            assert_eq!(first, of_both_products(&[THE_24TH, THE_25TH]));
+            assert_eq!(second, []);
+        }
+
+        #[rstest]
+        fn a_definitions_fill_over_a_longer_window_asks_only_its_new_days() {
+            let dir = tempfile::tempdir().unwrap();
+            let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+            define_gold_options(dir.path(), &databento, the_25th());
+            let longer = define_gold_options(
+                dir.path(),
+                &databento,
+                (november("25T00:00:00"), november("26T23:59:59.999999999")),
+            );
+
+            assert_eq!(longer, of_both_products(&[THE_26TH]));
+        }
+
+        /// While Databento's dataset ends at noon on the 26th, that day is asked short of its end, so
+        /// it stores nothing, not even OG3's 3725 call of its midnight snapshot. Asked again once the
+        /// day is complete, it stores that call and the 3750 call listed at 15:00.
+        #[rstest]
+        fn a_day_the_dataset_ends_within_is_asked_again_once_complete() {
+            let dir = tempfile::tempdir().unwrap();
+            let window = (november("25T00:00:00"), november("26T23:59:59.999999999"));
+            let at_noon = MockDatabento::start_with_glbx_range(GLBX_RANGE_26_NOVEMBER_NOON);
+            let complete = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+            define_gold_options(dir.path(), &at_noon, window);
+            let again = define_gold_options(dir.path(), &complete, window);
+
+            assert_eq!(again, of_both_products(&[THE_26TH]));
+            let defined_at = |id: &str| -> Vec<Timestamp> {
+                ParquetDataCatalog::new(dir.path(), None, None, None, None)
+                    .instruments(Some(&[id.to_string()]), None, None)
+                    .unwrap()
+                    .iter()
+                    .map(|instrument| Timestamp::from(instrument.ts_init()))
+                    .collect()
+            };
+            assert_eq!(
+                (
+                    defined_at("OG3Z26 C3725.XCEC"),
+                    defined_at("OG3Z26 C3750.XCEC")
+                ),
+                (vec![november("26T00:00:00")], vec![november("26T15:00:00")])
+            );
+        }
+
+        /// A day Databento defines nothing on stores no definition, but its answer is kept as each
+        /// product's DBN file of the day, so it is not asked again.
+        #[rstest]
+        fn a_day_databento_defines_nothing_on_is_not_asked_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let databento =
+                MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, &[THE_26TH]);
+            let window = (november("25T00:00:00"), november("26T23:59:59.999999999"));
+
+            let first = define_gold_options(dir.path(), &databento, window);
+            let again = define_gold_options(dir.path(), &databento, window);
+
+            let window_days = ["OG.OPT", "OG3.OPT"].into_iter().flat_map(|parent| {
+                [THE_25TH, THE_26TH].map(|day| (parent.to_string(), day.to_string()))
+            });
+            assert_eq!(
+                first,
+                of_both_products(&[THE_24TH])
+                    .into_iter()
+                    .chain(window_days)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(again, []);
+            let files = dir.path().join("databento/GLBX.MDP3");
+            assert!(
+                ["OG.OPT", "OG3.OPT"].iter().all(|parent| files
+                    .join(parent)
+                    .join("2026-11-26.definition.dbn.zst")
+                    .is_file()),
+                "{}",
+                files.display()
+            );
+        }
+
+        /// Databento's gateway timing out a day's ask (504) is asked again, and the fill goes on.
+        #[rstest]
+        fn a_day_databento_s_gateway_times_out_is_asked_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let databento =
+                MockDatabento::start_refusing_first(GLBX_RANGE_27_NOVEMBER, &[], &[504]);
+
+            let asked = define_gold_options(dir.path(), &databento, the_25th());
+
+            let mut expected = vec![("OG.OPT".to_string(), THE_24TH.to_string())];
+            expected.extend(of_both_products(&[THE_24TH, THE_25TH]));
+            assert_eq!(asked, expected);
+            assert_eq!(
+                option_definitions(dir.path()),
+                [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
+            );
+        }
+
+        /// Databento refusing a day's ask itself (422) fails the fill at once, naming the day, and
+        /// leaves no file of it, so the next fill asks it again.
+        #[rstest]
+        fn a_day_databento_refuses_fails_the_fill_and_keeps_no_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let databento =
+                MockDatabento::start_refusing_first(GLBX_RANGE_27_NOVEMBER, &[], &[422]);
+
+            let (defined, asked) = try_define_gold_options(dir.path(), &databento, the_25th());
+
+            let err = defined.unwrap_err();
+            assert!(format!("{err:#}").contains("OG.OPT.XCEC"), "{err:#}");
+            assert_eq!(asked, [("OG.OPT".to_string(), THE_24TH.to_string())]);
+            assert!(
+                !dir.path()
+                    .join("databento/GLBX.MDP3/OG.OPT/2026-11-24.definition.dbn.zst")
+                    .exists()
+            );
+        }
     }
 }

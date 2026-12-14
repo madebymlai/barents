@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use clap::Args;
 use ibapi::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
 use jiff::SignedDuration;
-use lse::CmeGroupVenue;
 use nautilus_core::Params;
 use nautilus_interactive_brokers::{
     common::{
@@ -39,7 +38,7 @@ use crate::{
     live::node::{Clients, ExecClient},
     option_series::OptionSeries,
     strategy::requirements::{CatalogSeries, TickSeries},
-    venues::BookFormat,
+    venues::{BookFormat, OptionSymbology},
 };
 
 #[derive(Debug, Clone, Args)]
@@ -147,25 +146,24 @@ impl IbClients {
 /// `build_options_chain`) expiring within `window`, in whole days, and `force_instrument_update`,
 /// so that the data engine asks the client rather than a catalog (`dispatch_instruments_request`).
 ///
-/// A futures root (`GC.XCEC`) is IB's continuous future on the exchange of its CME Group venue,
-/// which IB's adapter gives (`possible_exchanges_for_venue`), with a second contract asking for
-/// the root's futures chain, unbounded, as the adapter answers an options chain without the
-/// futures its options sit on. A dated future (`GCG27.XCEC`) is that future, and an `OPRA`
-/// underlying a stock on SMART. See `README.md`.
+/// For `OptionSymbology::Cme`, a futures root (`GC.XCEC`) is IB's continuous future on the
+/// exchange of its CME Group venue, which IB's adapter gives (`possible_exchanges_for_venue`),
+/// with a second contract asking for the root's futures chain, unbounded, as the adapter answers
+/// an options chain without the futures its options sit on; a dated future (`GCG27.XCEC`) is that
+/// future. For `OptionSymbology::Osi`, the underlying is a stock on SMART. See `README.md`.
 ///
 /// # Errors
 ///
-/// Returns an error if the underlying is on a CME Group venue and is no futures contract, or on
-/// any venue but a CME Group venue and `OPRA`.
-pub(crate) fn option_definitions(
+/// Returns an error if the underlying of a CME series is no futures contract.
+pub(in crate::venues) fn option_definitions(
     series: &OptionSeries,
     window: SignedDuration,
+    symbology: OptionSymbology,
 ) -> anyhow::Result<Params> {
     let underlying = series.underlying();
-    let cme_group = CmeGroupVenue::of(underlying.venue).is_some();
-    let root = cme_group && series.cache_underlying().is_none();
-    let contract = match underlying.venue.as_str() {
-        _ if root => Contract {
+    let root = symbology == OptionSymbology::Cme && series.cache_underlying().is_none();
+    let contract = match symbology {
+        OptionSymbology::Cme if root => Contract {
             security_type: SecurityType::ContinuousFuture,
             symbol: Symbol::from(underlying.symbol.as_str()),
             exchange: Exchange::from(
@@ -174,7 +172,7 @@ pub(crate) fn option_definitions(
             currency: Currency::from("USD"),
             ..Default::default()
         },
-        _ if cme_group => {
+        OptionSymbology::Cme => {
             anyhow::ensure!(
                 parse_futures_symbol(underlying.symbol.as_str()).is_some(),
                 "{series}: {underlying} is no futures contract IB lists options on"
@@ -182,14 +180,13 @@ pub(crate) fn option_definitions(
             Symbology::new(InteractiveBrokersInstrumentProviderConfig::default().symbology_method)
                 .contract(underlying, None)?
         }
-        "OPRA" => Contract {
+        OptionSymbology::Osi => Contract {
             security_type: SecurityType::Stock,
             symbol: Symbol::from(underlying.symbol.as_str()),
             exchange: Exchange::from("SMART"),
             currency: Currency::from("USD"),
             ..Default::default()
         },
-        venue => anyhow::bail!("{series}: IB's client loads no options under {venue}"),
     };
     let futures = root.then(|| ConfiguredContract {
         build_futures_chain: Some(true),
@@ -233,16 +230,16 @@ pub(crate) fn option_definitions(
 ///
 /// Returns an error if two series have one IB symbol on different venues, or an instrument of
 /// `loaded` has an IB symbol whose longest matching series' is on another venue, naming both.
-pub fn option_venues(
-    options: &[OptionSeries],
+pub(in crate::venues) fn option_venues(
+    options: &[(&OptionSeries, OptionSymbology)],
     loaded: &[InstrumentId],
 ) -> anyhow::Result<HashMap<String, String>> {
     let mut venues: Vec<(String, Venue, &OptionSeries)> = Vec::new();
 
-    for series in options {
+    for &(series, symbology) in options {
         let underlying = series.underlying();
         let symbol = parse_futures_symbol(underlying.symbol.as_str())
-            .filter(|_| CmeGroupVenue::of(underlying.venue).is_some())
+            .filter(|_| symbology == OptionSymbology::Cme)
             .map_or(underlying.symbol.as_str(), |future| future.root)
             .to_string();
 
@@ -582,7 +579,7 @@ mod tests {
             &gateway(),
             &paper(),
             &[],
-            option_venues(&series, &[]).unwrap(),
+            crate::venues::option_venues(&series, &[]).unwrap(),
         )
         .data;
 
@@ -607,7 +604,7 @@ mod tests {
             &gateway(),
             &paper(),
             &[gcg27],
-            option_venues(&series, &[gcg27]).unwrap(),
+            crate::venues::option_venues(&series, &[gcg27]).unwrap(),
         )
         .data;
 
@@ -623,7 +620,7 @@ mod tests {
     /// gateway on 28 November 2026 (`load_contract_spec` with `build_options_chain`, GC on COMEX
     /// and AAPL on SMART), when barents mapped GC to GLBX, the id they were written under.
     fn ib_options(json: &str) -> Vec<OptionContract> {
-        let venues = option_venues(
+        let venues = crate::venues::option_venues(
             &[options_on("GC.XCEC", "OG"), options_on("AAPL.OPRA", "AAPL")],
             &[],
         )
@@ -776,6 +773,7 @@ mod tests {
         let params = option_definitions(
             &options_on(underlying, product),
             SignedDuration::from_hours(24),
+            OptionSymbology::Cme,
         )
         .unwrap();
 
@@ -790,7 +788,7 @@ mod tests {
     /// IB gives its chain's contracts.
     #[rstest]
     fn each_series_symbol_is_mapped_to_its_venue_a_future_s_by_its_root() {
-        let venues = option_venues(
+        let venues = crate::venues::option_venues(
             &[
                 options_on("GC.XCEC", "OG"),
                 options_on("ESH27.XCME", "ES"),

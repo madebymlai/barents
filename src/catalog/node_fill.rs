@@ -24,7 +24,9 @@
 //! (`docs/developer_guide/adapters.md`, "Instrument definition updates"), and the clients answering
 //! the contract's series read it from the node's cache. The catalog holds it by then and answers.
 
-use std::{cell::RefCell, collections::VecDeque, fmt::Display, path::Path, rc::Rc};
+use std::{
+    cell::RefCell, collections::VecDeque, fmt::Display, num::NonZeroUsize, path::Path, rc::Rc,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -49,7 +51,6 @@ use super::catalog_config;
 use crate::{
     strategy::requirements::{CatalogSeries, CustomSlice, SeriesSlice},
     time_range::{self, Windows},
-    venues,
 };
 
 /// What a fill asks a source for: an instrument's definition, or one of its series.
@@ -61,7 +62,7 @@ pub enum FillData {
     Quotes(InstrumentId),
     /// `TradeTick`s (`request_trades`).
     Trades(InstrumentId),
-    /// `OrderBookDepth` snapshots at the book levels of its venue (`venues::book_format`).
+    /// `OrderBookDepth` snapshots at the book depth of the client filling them (`NodeClient::book_depth`).
     Depth(InstrumentId),
     /// `OrderBookDelta`s (`request_book_deltas`).
     Deltas(InstrumentId),
@@ -272,6 +273,9 @@ fn at(ns: u64) -> Timestamp {
 pub struct NodeClient {
     pub factory: Box<dyn DataClientFactory>,
     pub config: Box<dyn ClientConfig>,
+    /// The levels on each side of book depth snapshots this client serves, or `None` if it serves
+    /// none.
+    pub book_depth: Option<NonZeroUsize>,
 }
 
 /// The data clients of a fill, and the requests asked of them in order.
@@ -289,6 +293,7 @@ struct Asked {
     request: Request,
     client: ClientId,
     windows: Option<Windows>,
+    book_depth: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +353,7 @@ impl NodeFill {
             return;
         }
         let id = ClientId::new(client.factory.name());
+        let book_depth = client.book_depth;
         self.clients.push(client);
         self.requests.extend(requests.iter().map(|&request| Asked {
             request: Request::Series(request),
@@ -356,11 +362,13 @@ impl NodeFill {
                 FillData::Instrument(_) => None,
                 data => Some(windows(data)),
             },
+            book_depth,
         }));
         self.requests.extend(custom.iter().map(|request| Asked {
             request: Request::Custom(request.clone()),
             client: id,
             windows: None,
+            book_depth,
         }));
     }
 
@@ -494,20 +502,21 @@ impl FillActor {
 
     /// Sends `asked` to the data engine with `update_catalog`.
     ///
-    /// Depth is asked at the levels of its venue's book (`venues::book_format`), which is the one
-    /// format of the catalog's depth series.
+    /// Depth is asked at the client's configured book depth (`NodeClient::book_depth`), which is
+    /// the one format of the catalog's depth series.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - Nautilus refuses the request.
-    /// - The request asks for the depth of a venue whose book has none. The error names the
+    /// - The request asks for the depth of a client with no `book_depth`. The error names the
     ///   instrument.
     fn issue(&mut self, asked: Asked) -> anyhow::Result<UUID4> {
         let Asked {
             request,
             client,
             windows,
+            book_depth,
         } = asked;
         let FillRequest { data, from, to } = match request {
             Request::Series(request) => request,
@@ -526,35 +535,42 @@ impl FillActor {
             }
         };
         let params = Some(written_back(from, to, windows));
-        let (from, to, client) = (Some(from), Some(to), Some(client));
+        let (from, to, client_id) = (Some(from), Some(to), Some(client));
 
         match data {
             FillData::Instrument(instrument_id) => {
-                self.request_instrument(instrument_id, from, to, client, params)
+                self.request_instrument(instrument_id, from, to, client_id, params)
             }
             FillData::Quotes(instrument_id) => {
-                self.request_quotes(instrument_id, from, to, None, client, params)
+                self.request_quotes(instrument_id, from, to, None, client_id, params)
             }
             FillData::Trades(instrument_id) => {
-                self.request_trades(instrument_id, from, to, None, client, params)
+                self.request_trades(instrument_id, from, to, None, client_id, params)
             }
             FillData::Depth(instrument_id) => {
-                let levels = venues::book_format(instrument_id.venue)
-                    .and_then(|book| book.depth)
-                    .with_context(|| {
-                        format!(
-                            "the book of {} has no depth: none of {instrument_id} is asked",
-                            instrument_id.venue
-                        )
-                    })?;
-                self.request_book_depth(instrument_id, from, to, None, Some(levels), client, params)
+                let levels = book_depth.with_context(|| {
+                    format!(
+                        "the client {client} has no book depth: none of {instrument_id} is asked"
+                    )
+                })?;
+                self.request_book_depth(
+                    instrument_id,
+                    from,
+                    to,
+                    None,
+                    Some(levels),
+                    client_id,
+                    params,
+                )
             }
             FillData::Deltas(instrument_id) => {
-                self.request_book_deltas(instrument_id, from, to, None, client, params)
+                self.request_book_deltas(instrument_id, from, to, None, client_id, params)
             }
-            FillData::Bars(bar_type) => self.request_bars(bar_type, from, to, None, client, params),
+            FillData::Bars(bar_type) => {
+                self.request_bars(bar_type, from, to, None, client_id, params)
+            }
             FillData::Funding(instrument_id) => {
-                self.request_funding_rates(instrument_id, from, to, None, client, params)
+                self.request_funding_rates(instrument_id, from, to, None, client_id, params)
             }
         }
     }

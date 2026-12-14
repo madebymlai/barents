@@ -71,11 +71,10 @@ mod gateway;
 pub use gateway::IbAccount;
 use gateway::IbGateway;
 mod live;
-pub(in crate::venues) use live::BOOK;
 #[cfg(test)]
 pub(in crate::venues) use live::offline_clients;
-pub use live::option_venues;
-pub(crate) use live::{IbLiveArgs, clients, option_definitions, streams};
+pub(in crate::venues) use live::{BOOK, option_definitions, option_venues};
+pub(crate) use live::{IbLiveArgs, clients, streams};
 
 /// IB's settings of a catalog fill.
 #[derive(Debug, Args)]
