@@ -45,10 +45,7 @@ fn config_daily() -> ModelConfig {
             retrain: Retrain::Every(SignedDuration::from_hours(24)),
             ..hourly_trades()
         },
-        Margins {
-            long: Some(SideMargin::Any),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::Any),
     )
 }
 

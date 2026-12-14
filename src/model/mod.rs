@@ -13,7 +13,9 @@
 //!   weighted fits and the Gram overlap kernel for calibration.
 //! - `calibration`: maps a pair's predictions of R to each side's expected R, and a meta's
 //!   predictions to its expected R.
-//! - `payoff`: the side a decision trades, picked by its expected R.
+//! - `payoff`: the side a decision trades, picked by its expected R (`Picked`).
+//! - `projection`: level-specific row projections combining features, payoff columns, and picked
+//!   primary signals.
 //! - `config`: the model section of a strategy's config.
 //! - `blueprint`: what the config alone determines about the model, validated.
 //! - `train`: fits a model for each side on a window of the dataset. Calibrates the models
@@ -49,6 +51,7 @@ pub mod launcher;
 pub mod learner;
 pub mod meta;
 pub mod payoff;
+pub mod projection;
 pub mod report;
 pub mod schedule;
 pub mod score;

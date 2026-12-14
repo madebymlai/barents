@@ -11,10 +11,9 @@
 //!
 //! The handle takes the payoff features from the target it sets (`targets::TargetSetter`). The
 //! meta's examples, a train and the walk forward take them from each dataset row
-//! (`dataset::DatasetRow::payoffs`). Each level reads its own row of them
-//! (`features::LevelFeatures`), which the model set's level holds. The primary's pair builds its
-//! rows (`store::Pair::expect`): a two-sided pair one row of both sides' payoffs for both its
-//! models, a one-sided pair its side's.
+//! (`dataset::DatasetRow::payoffs`). Each loaded level owns its row projection
+//! (`model::projection`) and builds its own rows (`store::LoadedPrimary::expect`,
+//! `store::LoadedMetaLevel::predict_delta`).
 //!
 //! `new` lists the model sets once and fails on a read error. `list` lists them again, and the
 //! caller decides what a failure means. The handle logs it. The meta's examples fail. A failed
@@ -25,17 +24,15 @@
 //! checks, the decision fails with an error naming the model set and the check. The model set is
 //! read again at the next decision.
 //!
-//! `evaluate` decides on the model set's levels by their rules (`store::LoadedLevel`), in one
-//! match. The pairs that load are a primary pair, alone or with a filtering meta (`config`).
-//! - The primary's pair picks among the sides with the evaluation in `pick_among`. A train's meta
-//!   also learns from that evaluation, and its out-of-fold primary is in no store. Each side's `E'`
-//!   (`store::Pair::expect`) is held to its margin (`config::SideMargin`). `payoff::pick` picks
-//!   among the sides by `E'` (`Picked::among`).
+//! `evaluate` decides on the model set's `LoadedPrimary` and optional `LoadedMetaLevel`:
+//! - The primary picks among its traded sides (`pick_among`). A train's meta also learns from that
+//!   evaluation, and its out-of-fold primary is in no store. Each side's `E'`
+//!   (`store::LoadedPrimary::expect`) is held to its margin (`config::SideMargin`). `payoff::pick`
+//!   picks among the sides by `E'` (`Picked::among`).
 //! - The side picked is taken if the filtering meta expects a net R of at least its margin
-//!   (`MetaVerdict::of`, `R::reached_by`). The meta model reads its features with that side's
-//!   payoff, that side, its `E'`, the side call signed by it and the decision's `C'`
-//!   (`features::LevelFeatures::meta_row`). It expects the pick's `E'` plus its calibrated residual
-//!   over it (`store::LoadedMeta::predict_delta`), so a meta of slope nought expects that `E'` to
+//!   (`MetaVerdict::of`, `R::reached_by`). The meta model reads its projected row
+//!   (`projection::MetaProjection`) and expects the pick's `E'` plus its calibrated residual over
+//!   it (`store::LoadedMetaLevel::predict_delta`), so a meta of slope nought expects that `E'` to
 //!   the bit.
 //! - A train counts each level's picks by the same two rules (`train::Rows::picked`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
@@ -45,10 +42,8 @@ use jiff::Timestamp;
 
 use super::{
     calibration::Expected,
-    config::Margins,
-    features::LevelFeatures,
-    payoff,
-    store::{LoadedLevel, ModelSet, ModelStore, Pair, Swap},
+    payoff::Picked,
+    store::{LoadedPrimary, ModelSet, ModelStore, Swap},
     targets::{PerSide, Side},
 };
 use crate::strategy::risk::R;
@@ -60,21 +55,6 @@ pub struct DecidingModels {
     /// The time each model set is valid from.
     listed: Vec<Timestamp>,
     model_sets: Swap<ModelSet>,
-}
-
-/// The side a decision picks, before any meta.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Picked {
-    pub side: Side,
-    /// The net R the pair expects from the trade (its `E'`).
-    pub expected_r: R,
-    pub expected: Expected,
-}
-
-#[derive(Debug)]
-struct SideEvaluation {
-    expected: Expected,
-    picked: Option<Picked>,
 }
 
 #[derive(Debug)]
@@ -94,23 +74,6 @@ pub(super) struct EvaluatedPick {
 pub(super) enum MetaVerdict {
     Accepted(R),
     Declined(f64),
-}
-
-impl Picked {
-    /// Returns the side of the greatest finite `E'` of `expected` that clears its margin in
-    /// `margins`, or `None` if no side clears or two tie (`payoff::pick`).
-    #[must_use]
-    pub fn among(expected: Expected, margins: Margins) -> Option<Self> {
-        payoff::pick(margins.sides().filter_map(|(side, margin)| {
-            let expected_r = R::finite(expected.of(side))?;
-            let picked = Self {
-                side,
-                expected_r,
-                expected,
-            };
-            Some((picked, expected_r, margin))
-        }))
-    }
 }
 
 impl MetaVerdict {
@@ -212,56 +175,34 @@ impl DecidingModels {
     /// # Errors
     ///
     /// Returns an error if a model fails to predict.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
     pub(super) fn evaluate(
         model_set: &ModelSet,
         features: &[f64],
         payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<RowEvaluation> {
-        let levels = model_set.levels();
-        let (pair, margins, reads) = match &levels.primary {
-            LoadedLevel::Pair {
-                pair,
-                margins,
-                features,
-            } => (pair, *margins, features),
-            LoadedLevel::Filter { .. } => {
-                unreachable!("a primary with a single `margin` is refused at load")
-            }
-        };
-        let SideEvaluation { expected, picked } =
-            Self::evaluate_sides(pair, margins, reads, features, payoffs)?;
-        let Some(picked) = picked else {
+        let primary = model_set.primary();
+        let expected = primary.expect(features, payoffs)?;
+        let Some(picked) = Picked::among(expected, primary.margins()) else {
             return Ok(RowEvaluation {
                 expected,
                 pick: None,
             });
         };
-        let meta = match &levels.meta {
-            None => None,
-            Some(LoadedLevel::Filter {
-                model,
-                margin,
-                features: reads,
-            }) => {
-                let delta = model.predict_delta(&reads.meta_row(features, payoffs, picked))?;
-                Some(MetaVerdict::of(picked.expected_r, delta, *margin))
-            }
-            Some(LoadedLevel::Pair { .. }) => {
-                unreachable!("a meta with a per-side `margin` behind a primary is refused at load")
-            }
-        };
+        let meta = model_set
+            .meta()
+            .map(|meta| {
+                let delta = meta.predict_delta(features, payoffs, picked)?;
+                Ok::<_, anyhow::Error>(MetaVerdict::of(picked.expected_r, delta, meta.margin()))
+            })
+            .transpose()?;
         Ok(RowEvaluation {
             expected,
             pick: Some(EvaluatedPick { picked, meta }),
         })
     }
 
-    /// Picks the side with the greatest finite `E'` that clears its margin in `margins`, of the
-    /// decision of `features` and each side's `payoffs`, read as `reads` (`Pair::expect`).
+    /// Picks the side with the greatest finite `E'` that clears its margin in `primary`, of the
+    /// decision of `features` and each side's `payoffs` (`LoadedPrimary::expect`).
     ///
     /// Returns `None` if no side clears its margin or two tie (`payoff::pick`).
     ///
@@ -269,27 +210,12 @@ impl DecidingModels {
     ///
     /// Returns an error if a model fails to predict.
     pub fn pick_among(
-        pair: &Pair,
-        margins: Margins,
-        reads: &LevelFeatures,
+        primary: &LoadedPrimary,
         features: &[f64],
         payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<Option<Picked>> {
-        Ok(Self::evaluate_sides(pair, margins, reads, features, payoffs)?.picked)
-    }
-
-    fn evaluate_sides(
-        pair: &Pair,
-        margins: Margins,
-        reads: &LevelFeatures,
-        features: &[f64],
-        payoffs: PerSide<&[f64]>,
-    ) -> anyhow::Result<SideEvaluation> {
-        let expected = pair.expect(reads, features, payoffs)?;
-        Ok(SideEvaluation {
-            expected,
-            picked: Picked::among(expected, margins),
-        })
+        let expected = primary.expect(features, payoffs)?;
+        Ok(Picked::among(expected, primary.margins()))
     }
 }
 
@@ -316,13 +242,15 @@ mod tests {
         backtest::Commission,
         model::{
             calibration::{CenteredSlope, Ksplit, Line},
-            config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR, SideMargin},
+            config::{
+                Level, LevelConfig, Margins, MetaConfig, ModelConfig, PrimaryLabel, SideMargin,
+            },
             dataset::DatasetVenue,
             features::{FeatureSet, testing::MID},
             learner::{LearnerConfig, LightGbmConfig, Model, TrainingSet},
+            projection::{MetaProjection, PairProjection, SideProjection},
             store::{
-                ComponentModel, LoadedModel, ModelCalibration, ModelRole, StoredLevel, StoredModel,
-                StoredModelSet,
+                ComponentModel, LoadedModel, ModelKind, StoredModel, StoredModelSet, StoredPrimary,
             },
         },
         strategy::{Declared, EmaArgs, IndicatorsConfig, Series},
@@ -515,7 +443,7 @@ mod tests {
 
     fn with_both_and_meta() -> ModelConfig {
         let mut config = both_sides();
-        config.levels.meta = Some(meta());
+        config.meta = Some(meta());
         config
     }
 
@@ -537,31 +465,37 @@ mod tests {
         )
     }
 
-    fn model_of(model_set: &mut StoredModelSet, role: ModelRole) -> &mut StoredModel {
-        let levels = &mut model_set.levels;
-        match (role, &mut levels.primary, levels.meta.as_mut()) {
-            (ModelRole::Level, StoredLevel::Orthogonal { level, .. }, _) => level,
-            (ModelRole::SideCall, StoredLevel::Orthogonal { side_call, .. }, _) => side_call,
-            (ModelRole::Meta, _, Some(StoredLevel::One(meta))) => meta,
-            _ => panic!("no {role:?} model"),
+    #[derive(Debug, Clone, Copy)]
+    enum Slot {
+        Level,
+        SideCall,
+        Meta,
+    }
+
+    fn model_of(model_set: &mut StoredModelSet, slot: Slot) -> &mut StoredModel {
+        match (slot, &mut model_set.primary, model_set.meta.as_mut()) {
+            (Slot::Level, StoredPrimary::Orthogonal { level, .. }, _) => level,
+            (Slot::SideCall, StoredPrimary::Orthogonal { side_call, .. }, _) => side_call,
+            (Slot::Meta, _, Some(meta)) => meta,
+            _ => panic!("no {slot:?} model"),
         }
     }
 
     type Refuse = fn(&mut StoredModelSet);
 
     fn level_of_other_feature_names(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Level).manifest.feature_names = vec!["spread".to_string()];
+        model_of(model_set, Slot::Level).manifest.feature_names = vec!["spread".to_string()];
     }
 
     fn level_of_another_fingerprint(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Level).manifest.fingerprint = "f".repeat(64);
+        model_of(model_set, Slot::Level).manifest.fingerprint = "f".repeat(64);
     }
 
     /// Makes the level model six wide, though a pair's rows are five wide: the mid, the mean spread and
     /// commission, and their differences.
     fn level_of_another_width(model_set: &mut StoredModelSet) {
         let set = TrainingSet::new(6, vec![0.5; 12], vec![0.5; 2]).unwrap();
-        let level = model_of(model_set, ModelRole::Level);
+        let level = model_of(model_set, Slot::Level);
         level.model = LearnerConfig::Baseline {}
             .fit(&set)
             .unwrap()
@@ -571,33 +505,15 @@ mod tests {
     }
 
     fn level_not_predicting_its_probes(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Level).manifest.probes[0].prediction = 0.25 + f64::EPSILON;
-    }
-
-    /// Gives the level model a level line of its own, which a one-sided primary's model has.
-    fn level_with_a_level_line(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Level).manifest.calibration =
-            Some(ModelCalibration::Line(super::testing::AS_PREDICTED));
+        model_of(model_set, Slot::Level).manifest.probes[0].prediction = 0.25 + f64::EPSILON;
     }
 
     fn side_call_of_another_fingerprint(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::SideCall)
-            .manifest
-            .fingerprint = "f".repeat(64);
+        model_of(model_set, Slot::SideCall).manifest.fingerprint = "f".repeat(64);
     }
 
     fn meta_of_another_fingerprint(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Meta).manifest.fingerprint = "f".repeat(64);
-    }
-
-    fn meta_without_its_centered_slope(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Meta).manifest.calibration = None;
-    }
-
-    /// Gives the meta a level line, which a one-sided primary's model has.
-    fn meta_with_a_level_line(model_set: &mut StoredModelSet) {
-        model_of(model_set, ModelRole::Meta).manifest.calibration =
-            Some(ModelCalibration::Line(super::testing::AS_PREDICTED));
+        model_of(model_set, Slot::Meta).manifest.fingerprint = "f".repeat(64);
     }
 
     /// The 10:00 set has its long `0.125 + 0.5`, the noon set `0.25 + 0.5` mutated by `refuse`. Each
@@ -617,10 +533,6 @@ mod tests {
         level_not_predicting_its_probes,
         "the primary's level model: it predicts"
     )]
-    #[case::of_a_level_with_a_level_line(
-        level_with_a_level_line,
-        "the primary's level model: its manifest holds a level line"
-    )]
     #[case::of_the_side_calls_fingerprint(
         side_call_of_another_fingerprint,
         "the primary's side_call model: its fingerprint"
@@ -628,14 +540,6 @@ mod tests {
     #[case::of_the_metas_fingerprint(
         meta_of_another_fingerprint,
         "the meta model: its fingerprint"
-    )]
-    #[case::of_a_meta_without_its_centered_slope(
-        meta_without_its_centered_slope,
-        "the meta model: its manifest holds no calibration"
-    )]
-    #[case::of_a_meta_with_a_level_line(
-        meta_with_a_level_line,
-        "the meta model: its manifest holds a level line"
     )]
     fn a_model_set_failing_a_check_stops_new_entries_naming_it_and_is_used_once_it_loads(
         #[case] refuse: Refuse,
@@ -697,10 +601,12 @@ mod tests {
     #[case::neither_clearing_its_margin(
     {
         let mut config = config();
-        config.levels.primary.label = Label::NetR(NetR { margin: Margin::PerSide(Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.5))),
-            short: Some(SideMargin::AtLeast(R::new(0.5))),
-        }) });
+        config.primary.label = PrimaryLabel::NetR {
+            margin: Margins::both(
+                SideMargin::AtLeast(R::new(0.5)),
+                SideMargin::AtLeast(R::new(0.5)),
+            ),
+        };
         config
     },
     (0.25, 0.25),
@@ -755,8 +661,10 @@ mod tests {
     /// A pair in no store, its level model predicting 0.25 and its side-call model -0.1, which its
     /// calibration takes to `C' = 0.1 + 0.5 * 0.25 = 0.225` and `D' = 1.5 * -0.1 = -0.15`: the long
     /// expects 0.15R and the short 0.3R.
-    fn pair_in_hand() -> Pair {
-        Pair::Orthogonal {
+    fn pair_in_hand(long: SideMargin, short: SideMargin) -> LoadedPrimary {
+        LoadedPrimary::Orthogonal {
+            long,
+            short,
             level: in_hand(0.25),
             side_call: in_hand(-0.1),
             calibration: Ksplit {
@@ -772,29 +680,23 @@ mod tests {
                     beta: 1.5,
                 },
             },
+            projection: PairProjection::new(
+                features().level(Level::Primary),
+                &config().target.payoff_names(),
+            ),
         }
     }
 
-    fn picked_in_hand(pair: &Pair, margins: Margins) -> Option<Picked> {
-        DecidingModels::pick_among(
-            pair,
-            margins,
-            &features().level(Level::Primary),
-            &ROW,
-            payoffs_of_one(),
-        )
-        .unwrap()
+    fn picked_in_hand(primary: &LoadedPrimary) -> Option<Picked> {
+        DecidingModels::pick_among(primary, &ROW, payoffs_of_one()).unwrap()
     }
 
     #[rstest]
     fn a_pair_in_hand_is_picked_among_on_its_calibrated_expectation() {
-        let picked = picked_in_hand(
-            &pair_in_hand(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.0))),
-                short: Some(SideMargin::AtLeast(R::new(0.0))),
-            },
-        )
+        let picked = picked_in_hand(&pair_in_hand(
+            SideMargin::AtLeast(R::new(0.0)),
+            SideMargin::AtLeast(R::new(0.0)),
+        ))
         .unwrap();
 
         assert_eq!(picked.side, Side::Short);
@@ -810,21 +712,20 @@ mod tests {
 
     #[rstest]
     fn a_side_of_a_pair_in_hand_is_held_to_its_own_margin() {
-        let picked = picked_in_hand(
-            &pair_in_hand(),
-            Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.0))),
-                short: Some(SideMargin::AtLeast(R::new(0.35))),
-            },
-        );
+        let picked = picked_in_hand(&pair_in_hand(
+            SideMargin::AtLeast(R::new(0.0)),
+            SideMargin::AtLeast(R::new(0.35)),
+        ));
 
         assert_eq!(picked.map(|picked| picked.side), Some(Side::Long));
     }
 
     /// A pair in no store whose calibration takes its level model's 0.25 to `C' = alpha` and its
     /// side-call model's -0.1 to `D' = -0.1 beta`.
-    fn pair_calibrated_to(alpha: f64, beta: f64) -> Pair {
-        Pair::Orthogonal {
+    fn pair_calibrated_to(alpha: f64, beta: f64) -> LoadedPrimary {
+        LoadedPrimary::Orthogonal {
+            long: SideMargin::Any,
+            short: SideMargin::Any,
             level: in_hand(0.25),
             side_call: in_hand(-0.1),
             calibration: Ksplit {
@@ -840,18 +741,17 @@ mod tests {
                     beta,
                 },
             },
+            projection: PairProjection::new(
+                features().level(Level::Primary),
+                &config().target.payoff_names(),
+            ),
         }
     }
-
-    const ANY: Margins = Margins {
-        long: Some(SideMargin::Any),
-        short: Some(SideMargin::Any),
-    };
 
     /// The long expects `-1000 - 0.05` R and the short `-1000 + 0.05` R.
     #[rstest]
     fn of_two_sides_of_any_margin_the_one_expected_the_more_trades_however_far_below_nought() {
-        let picked = picked_in_hand(&pair_calibrated_to(-1000.0, 1.0), ANY);
+        let picked = picked_in_hand(&pair_calibrated_to(-1000.0, 1.0));
 
         assert_eq!(picked.map(|picked| picked.side), Some(Side::Short));
     }
@@ -859,7 +759,7 @@ mod tests {
     /// A side call of slope nought expects the long and the short alike.
     #[rstest]
     fn two_sides_of_any_margin_expected_alike_trade_neither() {
-        assert_eq!(picked_in_hand(&pair_calibrated_to(-0.5, 0.0), ANY), None);
+        assert_eq!(picked_in_hand(&pair_calibrated_to(-0.5, 0.0)), None);
     }
 
     #[rstest]
@@ -867,15 +767,15 @@ mod tests {
     #[case::minus_infinity(f64::NEG_INFINITY)]
     #[case::infinity(f64::INFINITY)]
     fn an_expected_r_not_finite_clears_no_margin_of_any(#[case] level: f64) {
-        assert_eq!(picked_in_hand(&pair_calibrated_to(level, 1.0), ANY), None);
+        assert_eq!(picked_in_hand(&pair_calibrated_to(level, 1.0)), None);
     }
 
     /// The short's model reads the mid and the short's spread and commission, and predicts 0.5, which
     /// its level line takes to `0.25 + 0.5 * 0.5`.
     #[rstest]
     fn a_one_sided_pair_in_hand_expects_its_level_line_and_no_side_call() {
-        let pair = Pair::OneSide {
-            side: Side::Short,
+        let primary = LoadedPrimary::OneSide {
+            margin: SideMargin::AtLeast(R::new(0.0)),
             model: LoadedModel::new(
                 predicting(3, 0.5),
                 Line {
@@ -886,15 +786,14 @@ mod tests {
                 },
                 0.5,
             ),
+            projection: SideProjection::new(
+                features().level(Level::Primary),
+                Side::Short,
+                &config().target.payoff_names(),
+            ),
         };
 
-        let picked = picked_in_hand(
-            &pair,
-            Margins {
-                long: None,
-                short: Some(SideMargin::AtLeast(R::new(0.0))),
-            },
-        );
+        let picked = picked_in_hand(&primary);
 
         assert_eq!(
             picked,
@@ -914,29 +813,37 @@ mod tests {
     /// Each side's baseline is the level model's plus or less half the side-call model's, its weighted
     /// mean R: `0.25 + 0.5 / 2` and `0.25 - 0.5 / 2`. One side's is its model's.
     #[rstest]
-    #[case::the_long_of_a_pair(Side::Long, 0.5)]
-    #[case::the_short_of_a_pair(Side::Short, 0.0)]
-    fn a_pairs_baseline_of_a_side_is_its_levels_plus_or_less_half_its_side_calls(
-        #[case] side: Side,
-        #[case] baseline: f64,
-    ) {
-        let pair = Pair::Orthogonal {
+    fn a_pairs_baseline_of_a_side_is_its_levels_plus_or_less_half_its_side_calls() {
+        let primary = LoadedPrimary::Orthogonal {
+            long: SideMargin::Any,
+            short: SideMargin::Any,
             level: in_hand(0.25),
             side_call: in_hand(0.5),
             calibration: super::testing::UNCHANGED,
+            projection: PairProjection::new(
+                features().level(Level::Primary),
+                &config().target.payoff_names(),
+            ),
         };
 
-        assert_eq!(pair.baseline(side), baseline);
+        let baselines: Vec<(Side, f64)> = primary.baselines().collect();
+        assert_eq!(baselines, [(Side::Long, 0.5), (Side::Short, 0.0)]);
     }
 
     #[rstest]
     fn a_one_sided_pairs_baseline_is_its_models() {
-        let pair = Pair::OneSide {
-            side: Side::Short,
+        let primary = LoadedPrimary::OneSide {
+            margin: SideMargin::Any,
             model: LoadedModel::new(predicting(3, 0.5), super::testing::AS_PREDICTED, -0.125),
+            projection: SideProjection::new(
+                features().level(Level::Primary),
+                Side::Short,
+                &config().target.payoff_names(),
+            ),
         };
 
-        assert_eq!(pair.baseline(Side::Short), -0.125);
+        let baselines: Vec<(Side, f64)> = primary.baselines().collect();
+        assert_eq!(baselines, [(Side::Short, -0.125)]);
     }
 
     fn with_meta_of(models: &Path, config: &ModelConfig, tenths: Option<usize>) -> DecidingModels {
@@ -1011,17 +918,20 @@ mod tests {
             Predicting::One(..) => config(),
             Predicting::Both { .. } => both_sides(),
         };
-        config.levels.meta = Some(lightgbm_meta());
+        config.meta = Some(lightgbm_meta());
         let mut meta = if learned {
             learned_meta(&config)
         } else {
             meta_baseline(&features(), &config, 9)
         };
-        meta.manifest.calibration = Some(ModelCalibration::Centered(CenteredSlope {
-            center: 0.3,
-            scale: 1.0,
-            beta: 0.0,
-        }));
+        meta.manifest.kind = ModelKind::Meta {
+            calibration: CenteredSlope {
+                center: 0.3,
+                scale: 1.0,
+                beta: 0.0,
+            },
+            out_of_fold: at(MIDNIGHT),
+        };
         let mut models = published_with(root.path(), &config, primary, Some(meta));
 
         let taken = decided(&mut models, NOON).unwrap();
@@ -1063,7 +973,7 @@ mod tests {
         assert_eq!(at_noon, None);
     }
 
-    fn lightgbm_meta() -> LevelConfig {
+    fn lightgbm_meta() -> MetaConfig {
         LevelConfig {
             learner: LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
             ..meta()
@@ -1089,7 +999,7 @@ mod tests {
                 }
             }
         }
-        let learner = &config.levels.meta.as_ref().unwrap().learner;
+        let learner = &config.meta.as_ref().unwrap().learner;
         let fitted = learner
             .fit(&TrainingSet::new(6, rows, labels).unwrap())
             .unwrap();
@@ -1102,7 +1012,7 @@ mod tests {
     fn learned_meta_decision(side_call: f64) -> Option<Taken> {
         let root = tempfile::tempdir().unwrap();
         let mut config = both_sides();
-        config.levels.meta = Some(lightgbm_meta());
+        config.meta = Some(lightgbm_meta());
         let meta = learned_meta(&config);
         let primary = Predicting::Both {
             level: 0.0,
@@ -1147,7 +1057,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         meta.model = text.into();
-        let row = features().level(Level::Meta).meta_row(
+        let row = MetaProjection::new(
+            features().level(Level::Meta),
+            &config().target.payoff_names(),
+        )
+        .row(
             &ROW,
             payoffs_of_one(),
             Picked {
@@ -1229,7 +1143,7 @@ mod tests {
             Predicting::One(Side::Long, 5),
             Some(fake(meta_baseline(&features, &config, 5))),
         );
-        let StoredLevel::One(long) = &mut model_set.levels.primary else {
+        let StoredPrimary::OneSide { model: long, .. } = &mut model_set.primary else {
             panic!("{model_set:?}");
         };
         **long = fake((**long).clone());
@@ -1275,7 +1189,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let features = for_the_primary_alone();
         let mut config = both_sides();
-        config.levels.meta = Some(meta());
+        config.meta = Some(meta());
         let store = model_store(root.path(), &features, &config);
         store
             .publish(&model_set_of(

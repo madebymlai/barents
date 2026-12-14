@@ -36,7 +36,7 @@ min_horizons = 100
 
 Each level's `label` names the target quantity (`net_r`, realized net R) and embeds its decision rule via `margin`:
 
-- **Primary (per-side table)**: `margin = { long = "...", short = "..." }` selects which side to trade. Omitting a side disables it. Both sides' models calibrate jointly (`Pair`; see [Training](#training)).
+- **Primary (per-side table)**: `margin = { long = "...", short = "..." }` selects which side to trade. Omitting a side disables it. Both sides' models calibrate jointly (`Ksplit`; see [Training](#training)).
 - **Meta (single threshold)**: `margin = "0.2R"` (a concrete R value, never `"any"`) accepts or rejects the primary's pick using one residual model calibrated by centered slope ([Meta-labeling](#meta-labeling)).
 
 Only two level combinations are valid: a standalone primary with per-side `margin`, or that primary paired with a meta with a single `margin`. Invalid combinations or margin strings fail config load.
@@ -64,7 +64,7 @@ Features reading an [option series](../option_series/README.md) receive every tr
 Features feed both levels by default unless scoped in code with `Declared::new("x").primary()` or `.meta()` (TOML never marks levels):
 
 - Every feature is computed and stored in the dataset regardless of level scope, so one dataset supports any primary/meta split.
-- Each level's input row contains shared features plus its own scoped features in declaration order, followed by rule-specific columns (`LevelFeatures` in [`features.rs`](features.rs)): a two-sided primary appends `mean_<p>` and `diff_<p>` payoff features; a one-sided primary appends that side's payoff features; a meta appends the picked side's payoff features plus `PICKED_FEATURES` ([Meta-labeling](#meta-labeling)).
+- Each level's input row contains shared features plus its own scoped features in declaration order (`LevelFeatures` in [`features.rs`](features.rs)), followed by rule-specific columns (`PairProjection`, `SideProjection`, `MetaProjection` in [`projection.rs`](projection.rs)): a two-sided primary appends `mean_<p>` and `diff_<p>` payoff features; a one-sided primary appends that side's payoff features; a meta appends the picked side's payoff features plus `PICKED_FEATURES` ([Meta-labeling](#meta-labeling)).
 - Scoping a feature to `.meta()` when `[model.meta]` is absent fails `ModelBlueprint::new`. Moving a feature between levels changes the fingerprint.
 
 #### Event filter
@@ -115,9 +115,9 @@ Make event filters depend solely on data within the warmup window and the grid s
 
 ### Decision rule
 
-`ModelHandle` loads the latest valid primary `Pair` from a single train timestamp ([`store.rs`](store.rs)) and never mixes models from different trains or runs half of a two-sided pair. Live decisions also wait for all warmup requests to complete.
+`ModelHandle` loads the latest valid primary (`LoadedPrimary` in [`store.rs`](store.rs)) from a single train timestamp and never mixes models from different trains or runs half of a two-sided pair. Live decisions also wait for all warmup requests to complete.
 
-- **Two-sided primary**: Fits a level model for mean R (`C = (Y_L + Y_S) / 2`) and a side-call model for spread R (`D = Y_L - Y_S`) on the same feature row. After calibration (`Ksplit` in [`calibration.rs`](calibration.rs)), expected net R is `E'_long = C' + D'/2` and `E'_short = C' - D'/2` (`Pair::expect`).
+- **Two-sided primary**: Fits a level model for mean R (`C = (Y_L + Y_S) / 2`) and a side-call model for spread R (`D = Y_L - Y_S`) on the same feature row. After calibration (`Ksplit` in [`calibration.rs`](calibration.rs)), expected net R is `E'_long = C' + D'/2` and `E'_short = C' - D'/2` (`LoadedPrimary::expect`).
 - **One-sided primary**: Fits one model of that side's net R using level features plus that side's payoff features, calibrated by its level line alone.
 - **Selection**: A side clears when its finite `E'` is `>=` its configured margin (`"any"` accepts any finite `E'`; non-finite values never clear). The higher clearing `E'` wins; exact ties produce no trade. On two-sided `{ long = "any", short = "any" }`, `C'` cancels so direction comes purely from `D' != 0`, and a flat or shrunk `beta_D == 0` ties both sides and skips trading. On one-sided `{ long = "any" }`, every finite `C'` passes even if `beta_C == 0`.
 - **No-trade guards**: No valid model set, cold/zero ATR, an exit rounded onto the reference price, or zero reference size produce no trade. Missing instruments always error even without a model.
@@ -234,7 +234,7 @@ Every model fit (folds, published primary, out-of-fold pair, and meta) weights e
 
 ### What a train publishes
 
-Each model manifest stores its `ModelRole`, `ModelCalibration`, uniqueness-weighted training mean baseline (picked-trade R mean for meta), and 16 verification probes spanning the window (`train.rs`, `StoredModelSet` in [`store.rs`](store.rs)). There is no internal holdout or per-refit promotion filter; evaluate models out of sample via `backtest` ([Scores](#scores)).
+Each model manifest stores its `ModelKind` (role, calibration, and meta `out_of_fold` timestamp), uniqueness-weighted training mean baseline (picked-trade R mean for meta), and 16 verification probes spanning the window (`train.rs`, `StoredModelSet` in [`store.rs`](store.rs)). There is no internal holdout or per-refit promotion filter; evaluate models out of sample via `backtest` ([Scores](#scores)).
 
 A train fails atomically (publishing nothing) if:
 
@@ -284,7 +284,7 @@ Training at `t` with meta window `Wm` first trains an unstored out-of-fold prima
 
 #### Meta input row
 
-Built consistently by `LevelFeatures::meta_row` ([`features.rs`](features.rs)) across training, live decisions, and scoring: meta-level features, picked side's payoff features, and `PICKED_FEATURES`:
+Built consistently by `MetaProjection::row` ([`projection.rs`](projection.rs)) across training, live decisions, and scoring: meta-level features, picked side's payoff features, and `PICKED_FEATURES`:
 
 - `picked_side` (`s`): `+1` for long, `-1` for short.
 - `signed_side_call_z`: `s * side_call_z` (`0` for one-sided primaries).
@@ -294,7 +294,7 @@ Standardizing primary signals as `(x - center) / scale` over the primary's calib
 
 #### Residual target
 
-The meta regresses the residual `r = Y - E'` over the out-of-fold primary's expected R and calibrates with a zero-intercept `CenteredSlope` across its own five purged folds. At decision time, `E'_meta = E' + beta_m * (f - center)` (`LoadedMeta::predict_delta`):
+The meta regresses the residual `r = Y - E'` over the out-of-fold primary's expected R and calibrates with a zero-intercept `CenteredSlope` across its own five purged folds. At decision time, `E'_meta = E' + beta_m * (f - center)` (`LoadedMetaLevel::predict_delta`):
 
 - Shrinking the residual slope toward zero falls back gracefully to the primary's `E'` instead of double-shrinking primary conviction. A constant or baseline meta reproduces `E'` exactly.
 - Omitting an intercept keeps the fresh `t` primary in control of overall level rather than injecting stale `t - Wm` mean residual noise.
@@ -332,7 +332,7 @@ At each decision, `ModelHandle` rescans the store and swaps atomically to the la
 
 ### Load checks and recovery
 
-Before activating a model set, `ModelHandle` verifies its fingerprint, ordered feature names/width, expected `ModelCalibration` for its role, and bit-exact reproduction of all 16 raw pre-calibration probes.
+Before activating a model set, `ModelHandle` verifies its fingerprint, ordered feature names/width, expected `ModelKind`, and bit-exact reproduction of all 16 raw pre-calibration probes.
 
 If the newest model set fails any check, new entries halt (the handle does not silently fall back to an older model set), open trades finish on their exits, and the handle retries on subsequent decisions. To repair a broken model set:
 

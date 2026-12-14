@@ -16,6 +16,7 @@ use barents::{
         dataset::DatasetRow,
         decide::DecisionRule,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
+        projection::SideProjection,
         store::{Probe, StoredModel},
         targets::{BracketSpec, Distance, Exit, Side, Target, TargetConfig},
     },
@@ -65,12 +66,9 @@ fn each_decision_uses_the_latest_model_valid_at_or_before_it() {
     let models = tempfile::tempdir().unwrap();
     let mut config = with_margins(
         hourly_trades(),
-        Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.0))),
-            short: None,
-        },
+        Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.0))),
     );
-    config.levels.primary.learner = LearnerConfig::Baseline {};
+    config.primary.learner = LearnerConfig::Baseline {};
 
     for (valid_from, tenths) in [
         ("02:00:00", 7),
@@ -134,16 +132,10 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
             .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
-    let mut config = with_margins(
-        hourly_trades(),
-        Margins {
-            long: Some(SideMargin::Any),
-            short: None,
-        },
-    );
-    config.levels.primary.learner = learner.clone();
-    config.levels.primary.window = SignedDuration::from_hours(72);
-    let primary = &config.levels.primary;
+    let mut config = with_margins(hourly_trades(), Margins::one(Side::Long, SideMargin::Any));
+    config.primary.learner = learner.clone();
+    config.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.primary;
     let holdout = t - HELD_OUT;
     let rows = std::thread::scope(|scope| {
         scope
@@ -156,8 +148,12 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
         .filter(|row| row.settled_at <= UnixNanos::from(t))
         .map(DatasetRow::of)
         .partition(|row| row.ts_event < UnixNanos::from(holdout));
-    let primary = features().level(Level::Primary);
-    let long = |row: &DatasetRow| primary.side_row(&row.features, row.payoffs().long);
+    let projection = SideProjection::new(
+        features().level(Level::Primary),
+        Side::Long,
+        &config.target.payoff_names(),
+    );
+    let long = |row: &DatasetRow| projection.row(&row.features, row.payoffs());
     let set = TrainingSet::new(
         5,
         fitted.iter().flat_map(long).collect(),
@@ -226,16 +222,10 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
             .build(),
     );
     // Every decision a long, to record its prediction
-    let mut config = with_margins(
-        hourly_trades(),
-        Margins {
-            long: Some(SideMargin::Any),
-            short: None,
-        },
-    );
-    config.levels.primary.learner = learner.clone();
-    config.levels.primary.window = SignedDuration::from_hours(72);
-    let primary = &config.levels.primary;
+    let mut config = with_margins(hourly_trades(), Margins::one(Side::Long, SideMargin::Any));
+    config.primary.learner = learner.clone();
+    config.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.primary;
     let holdout = t - HELD_OUT;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
@@ -249,13 +239,14 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
 
     // A long's row: the mid, then its take profit's R, its stop's nominal loss, its spread and its
     // commission
+    let projection = SideProjection::new(
+        features().level(Level::Primary),
+        Side::Long,
+        &config.target.payoff_names(),
+    );
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
-        .map(|row| {
-            features()
-                .level(Level::Primary)
-                .side_row(&row.features, row.payoffs().long)
-        })
+        .map(|row| projection.row(&row.features, row.payoffs()))
         .collect();
     let mut take_profits: Vec<f64> = long_rows.iter().map(|row| row[1]).collect();
     take_profits.sort_by(f64::total_cmp);
@@ -288,11 +279,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
             continue;
         };
         let expected = fitted
-            .predict(
-                &features()
-                    .level(Level::Primary)
-                    .side_row(&row.features, row.payoffs().long),
-            )
+            .predict(&projection.row(&row.features, row.payoffs()))
             .unwrap();
         assert_eq!(
             decision.level.to_bits(),
@@ -310,20 +297,10 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
 /// The hand-worked bracket of `backtest_targets`: 7.5 bps of the decision's mid on both sides,
 /// closing after 45 minutes, trading `side` alone at every decision.
 pub(crate) fn hand_worked(side: Side) -> ModelConfig {
-    let traded = Some(SideMargin::Any);
-    let margins = match side {
-        Side::Long => Margins {
-            long: traded,
-            short: None,
-        },
-        Side::Short => Margins {
-            long: None,
-            short: traded,
-        },
-    };
+    let margins = Margins::one(side, SideMargin::Any);
     let bps = Distance::BasisPoints(Decimal::new(75, 1));
     let mut config = with_margins(config(), margins);
-    config.levels.primary.learner = LearnerConfig::Baseline {};
+    config.primary.learner = LearnerConfig::Baseline {};
     ModelConfig {
         target: TargetConfig {
             spec: Target::builder()

@@ -15,8 +15,38 @@
 //! - Of two sides that trade, the one with the larger expected R is picked.
 //! - At a tie, no side is picked.
 
-use super::config::SideMargin;
+use super::{
+    calibration::Expected,
+    config::{Margins, SideMargin},
+    targets::Side,
+};
 use crate::strategy::risk::R;
+
+/// The side a decision picks, before any meta.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picked {
+    pub side: Side,
+    /// The net R the primary expects from the trade (its `E'`).
+    pub expected_r: R,
+    pub expected: Expected,
+}
+
+impl Picked {
+    /// Returns the side of the greatest finite `E'` of `expected` that clears its margin in
+    /// `margins`, or `None` if no side clears or two tie (`pick`).
+    #[must_use]
+    pub fn among(expected: Expected, margins: Margins) -> Option<Self> {
+        pick(margins.sides().filter_map(|(side, margin)| {
+            let expected_r = R::finite(expected.of(side))?;
+            let picked = Self {
+                side,
+                expected_r,
+                expected,
+            };
+            Some((picked, expected_r, margin))
+        }))
+    }
+}
 
 /// Returns the side of `sides` that trades.
 ///

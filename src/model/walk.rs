@@ -49,7 +49,7 @@ use super::{
     earnings::{Earnings, STRESS, Trade, in_r},
     schedule::{Models, Schedule},
     score::ExpectedScore,
-    store::{LoadedLevel, ModelStore},
+    store::ModelStore,
 };
 
 /// Checks the store before a backtest and scores the backtest after it, for one strategy.
@@ -159,14 +159,13 @@ impl WalkForward {
     fn judged(&self, rows: &[DatasetRow]) -> anyhow::Result<Models<Vec<Judged>>> {
         let listed = self.models.model_sets()?;
         let mut model_sets = self.models.swap();
-        let levels = self.models.levels();
         let mut judged = Models {
             long: None,
             short: None,
-            meta: levels.meta.as_ref().map(|_| vec![]),
+            meta: self.models.meta().map(|_| vec![]),
         };
 
-        for side in levels.primary.sides() {
+        for (side, _) in self.models.primary().rule().margins().sides() {
             judged.set_side(side, vec![]);
         }
 
@@ -177,19 +176,15 @@ impl WalkForward {
                 continue;
             };
             let evaluation = DecidingModels::evaluate(model_set, &row.features, row.payoffs())?;
-            let loaded = model_set.levels();
-            let LoadedLevel::Pair { pair, .. } = &loaded.primary else {
-                unreachable!("a primary with a `margin` is refused at load")
-            };
 
-            for side in levels.primary.sides() {
+            for (side, baseline) in model_set.primary().baselines() {
                 if let Some(judged) = judged.side_mut(side) {
                     judged.push(Judged {
                         valid_from,
                         ts_event: row.ts_event,
                         trade: row.trade(side),
                         expected: evaluation.expected.of(side),
-                        baseline: pair.baseline(side),
+                        baseline,
                         taken: evaluation
                             .pick
                             .as_ref()
@@ -198,8 +193,8 @@ impl WalkForward {
                 }
             }
 
-            if let (Some(pick), Some(LoadedLevel::Filter { model: meta, .. }), Some(judged)) =
-                (evaluation.pick, &loaded.meta, judged.meta.as_mut())
+            if let (Some(pick), Some(meta), Some(judged)) =
+                (evaluation.pick, model_set.meta(), judged.meta.as_mut())
                 && let Some(verdict) = pick.meta
             {
                 let (expected, taken) = match verdict {
@@ -453,7 +448,7 @@ mod calibrated {
         model::{
             blueprint::ModelBlueprint,
             calibration::Ksplit,
-            config::{Label, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
+            config::{LevelConfig, Margins, MetaLabel, ModelConfig, PrimaryLabel, SideMargin},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             features::FeatureSet,
@@ -461,7 +456,7 @@ mod calibrated {
                 LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig, RidgeConfig,
                 RidgeObjective,
             },
-            store::StoredLevel,
+            store::StoredPrimary,
             targets::{
                 BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Target, TargetConfig,
                 TargetRow,
@@ -809,9 +804,9 @@ mod calibrated {
                 SideMargin::Any,
                 Some(
                     LevelConfig::builder()
-                        .label(Label::NetR(NetR {
-                            margin: Margin::Single(R::new(stream.cost)),
-                        }))
+                        .label(MetaLabel::NetR {
+                            margin: R::new(stream.cost),
+                        })
                         .window(SignedDuration::from_hours(24 * WINDOW_DAYS))
                         .min_horizons(100)
                         .learner(learner.clone())
@@ -834,20 +829,17 @@ mod calibrated {
                 balance: Money::from("10000000 USD"),
                 latency: None,
             })
-            .levels(Levels {
-                primary: LevelConfig::builder()
-                    .label(Label::NetR(NetR {
-                        margin: Margin::PerSide(Margins {
-                            long: Some(side_margin),
-                            short: Some(side_margin),
-                        }),
-                    }))
+            .primary(
+                LevelConfig::builder()
+                    .label(PrimaryLabel::NetR {
+                        margin: Margins::both(side_margin, side_margin),
+                    })
                     .window(SignedDuration::from_hours(stream.window_hours))
                     .min_horizons(100)
                     .learner(learner)
                     .build(),
-                meta,
-            })
+            )
+            .maybe_meta(meta)
             .build()
     }
 
@@ -1177,8 +1169,7 @@ mod calibrated {
                 failed += 1;
                 continue;
             }
-            let StoredLevel::Orthogonal { calibration, .. } =
-                store.read(at).unwrap().levels.primary
+            let StoredPrimary::Orthogonal { calibration, .. } = store.read(at).unwrap().primary
             else {
                 panic!("{at}: a primary trading both sides holds an orthogonal pair");
             };
@@ -1730,8 +1721,8 @@ mod tests {
             blueprint::ModelBlueprint,
             calibration::{CenteredSlope, Ksplit, Line},
             config::{
-                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
-                Traded,
+                Level, LevelConfig, Margins, MetaConfig, MetaLabel, ModelConfig, PrimaryConfig,
+                PrimaryLabel, SideMargin,
             },
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
@@ -1739,11 +1730,9 @@ mod tests {
             earnings::Trades,
             features::{FeatureSet, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
+            projection::{MetaProjection, PairProjection, SideProjection},
             schedule::Retrain,
-            store::{
-                ModelCalibration, ModelManifest, ModelRole, StoredLevel, StoredModel,
-                StoredModelSet,
-            },
+            store::{ModelKind, ModelManifest, StoredModel, StoredModelSet, StoredPrimary},
             targets::{
                 BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Side, Target,
                 TargetConfig, TargetRow,
@@ -1778,39 +1767,32 @@ mod tests {
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .levels(Levels {
-                primary: level(
-                    24,
-                    NetR {
-                        margin: Margin::PerSide(Margins {
-                            long: Some(SideMargin::AtLeast(R::new(0.0))),
-                            short: Some(SideMargin::AtLeast(R::new(0.0))),
-                        }),
-                    },
+            .primary(primary_level(
+                24,
+                Margins::both(
+                    SideMargin::AtLeast(R::new(0.0)),
+                    SideMargin::AtLeast(R::new(0.0)),
                 ),
-                meta: None,
-            })
+            ))
             .build()
     }
 
-    /// A fake learner labeled with the net R `rule`, its window `window` hours.
-    fn level(window: i64, rule: NetR) -> LevelConfig {
+    fn primary_level(window: i64, margin: Margins) -> PrimaryConfig {
         LevelConfig::builder()
-            .label(Label::NetR(rule))
+            .label(PrimaryLabel::NetR { margin })
             .window(SignedDuration::from_hours(window))
             .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }
 
-    fn margins_of(config: &ModelConfig) -> Margins {
-        let Label::NetR(NetR {
-            margin: Margin::PerSide(margins),
-        }) = config.levels.primary.label
-        else {
-            panic!("{config:?}");
-        };
-        margins
+    fn meta_level(window: i64, margin: R) -> MetaConfig {
+        LevelConfig::builder()
+            .label(MetaLabel::NetR { margin })
+            .window(SignedDuration::from_hours(window))
+            .min_horizons(1)
+            .learner(LearnerConfig::Fake {})
+            .build()
     }
 
     fn requirements() -> DataRequirements {
@@ -1930,29 +1912,34 @@ mod tests {
         beta: 1.0,
     };
 
-    /// A fake model of `role`. It predicts the first feature of its row, and its baseline is
-    /// `baseline`. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
-    /// `CALIBRATION`.
+    /// A fake model of `kind`. It predicts the first feature of its row, and its baseline is
+    /// `baseline`.
     fn model_of(
         config: &ModelConfig,
-        role: ModelRole,
+        kind: ModelKind,
         fingerprint: String,
         baseline: f64,
     ) -> StoredModel {
-        let (payoff, primary) = (
-            config.target.payoff_names(),
-            features().level(Level::Primary),
-        );
-        let (names, calibration) = match role {
-            ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
-            ModelRole::Long | ModelRole::Short => (
-                primary.side_names(&payoff),
-                Some(ModelCalibration::Line(AS_PREDICTED)),
-            ),
-            ModelRole::Meta => (
-                primary.side_names(&payoff),
-                Some(ModelCalibration::Centered(CALIBRATION)),
-            ),
+        let payoff = config.target.payoff_names();
+        let names = match kind {
+            ModelKind::Level {} | ModelKind::SideCall {} => {
+                PairProjection::new(features().level(Level::Primary), &payoff)
+                    .names()
+                    .to_vec()
+            }
+            ModelKind::Long { .. } => {
+                SideProjection::new(features().level(Level::Primary), Side::Long, &payoff)
+                    .names()
+                    .to_vec()
+            }
+            ModelKind::Short { .. } => {
+                SideProjection::new(features().level(Level::Primary), Side::Short, &payoff)
+                    .names()
+                    .to_vec()
+            }
+            ModelKind::Meta { .. } => MetaProjection::new(features().level(Level::Meta), &payoff)
+                .names()
+                .to_vec(),
         };
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let model = LearnerConfig::Fake {}.fit(&set).unwrap();
@@ -1961,11 +1948,9 @@ mod tests {
                 fingerprint,
                 feature_names: names,
                 target: config.target.clone(),
-                role,
+                kind,
                 learner: LearnerConfig::Fake {},
-                calibration,
                 baseline,
-                out_of_fold: None,
                 probes: vec![],
             },
             model: model.save().unwrap(),
@@ -2010,12 +1995,12 @@ mod tests {
         fingerprint: &str,
         (long, short): (f64, f64),
         calibration: Ksplit,
-    ) -> StoredLevel {
+    ) -> StoredPrimary {
         let model =
-            |role, baseline| Box::new(model_of(config, role, fingerprint.to_string(), baseline));
-        StoredLevel::Orthogonal {
-            level: model(ModelRole::Level, (long + short) / 2.0),
-            side_call: model(ModelRole::SideCall, long - short),
+            |kind, baseline| Box::new(model_of(config, kind, fingerprint.to_string(), baseline));
+        StoredPrimary::Orthogonal {
+            level: model(ModelKind::Level {}, (long + short) / 2.0),
+            side_call: model(ModelKind::SideCall {}, long - short),
             calibration,
         }
     }
@@ -2028,16 +2013,14 @@ mod tests {
         dir: &Path,
         config: &ModelConfig,
         valid_from: Timestamp,
-        primary: StoredLevel,
+        primary: StoredPrimary,
         meta: Option<StoredModel>,
     ) {
         models(dir, config)
             .publish(&StoredModelSet {
                 valid_from,
-                levels: Levels {
-                    primary,
-                    meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
-                },
+                primary,
+                meta: meta.map(Box::new),
             })
             .unwrap();
     }
@@ -2046,8 +2029,8 @@ mod tests {
     /// side's baseline its `trained_baseline`.
     fn publish(dir: &Path, config: &ModelConfig, valid_from: Timestamp) {
         let fingerprint = dataset(dir, config).fingerprint().to_string();
-        let primary = match margins_of(config).traded() {
-            Traded::Both => pair_of(
+        let primary = match config.primary.margins() {
+            Margins::Both { .. } => pair_of(
                 config,
                 &fingerprint,
                 Side::BOTH
@@ -2055,12 +2038,15 @@ mod tests {
                     .into(),
                 TIED,
             ),
-            Traded::One(side) => StoredLevel::One(Box::new(model_of(
-                config,
-                ModelRole::of(side),
-                fingerprint,
-                trained_baseline(side, valid_from),
-            ))),
+            Margins::One { side, .. } => StoredPrimary::OneSide {
+                side,
+                model: Box::new(model_of(
+                    config,
+                    ModelKind::one_side(side, AS_PREDICTED),
+                    fingerprint,
+                    trained_baseline(side, valid_from),
+                )),
+            },
         };
         publish_model_set(dir, config, valid_from, primary, None);
     }
@@ -2140,14 +2126,10 @@ mod tests {
     }
 
     fn one_sided_scores(dir: &Path, side: Side) -> Scores {
-        let margin = |traded| (traded == side).then_some(SideMargin::AtLeast(R::new(0.5)));
         let mut config = config();
-        config.levels.primary.label = Label::NetR(NetR {
-            margin: Margin::PerSide(Margins {
-                long: margin(Side::Long),
-                short: margin(Side::Short),
-            }),
-        });
+        config.primary.label = PrimaryLabel::NetR {
+            margin: Margins::one(side, SideMargin::AtLeast(R::new(0.5))),
+        };
         let walk = walk_of(dir, &config);
         let span = ("2026-01-07T00:00:00Z", "2026-01-09T00:00:00Z");
         trained(dir, &config);
@@ -2244,12 +2226,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
         if has_meta {
-            config.levels.meta = Some(level(
-                48,
-                NetR {
-                    margin: Margin::Single(R::new(0.15)),
-                },
-            ));
+            config.meta = Some(meta_level(48, R::new(0.15)));
         }
         let walk = walk_of(dir.path(), &config);
         let start = at("2026-01-07T08:00:00Z");
@@ -2262,7 +2239,7 @@ mod tests {
             (0.0, 0.0),
             opposed(0.2),
         );
-        let meta = config.levels.meta.as_ref().map(|_| {
+        let meta = config.meta.as_ref().map(|_| {
             let mut meta = meta_model(dataset.fingerprint().to_string());
             predict_constant(&mut meta, 0.0);
             meta
@@ -2452,14 +2429,15 @@ mod tests {
     /// It predicts the first feature of the row, `x`, and expects the primary's `E'` plus
     /// `x - 0.6` (`CALIBRATION`). Its baseline is 0.5.
     fn meta_model(fingerprint: String) -> StoredModel {
-        let names = features()
-            .level(Level::Meta)
-            .meta_names(&config().target.payoff_names());
-        let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
-        let mut meta = model_of(&config(), ModelRole::Meta, fingerprint, 0.5);
-        meta.manifest.feature_names = names;
-        meta.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
-        meta
+        model_of(
+            &config(),
+            ModelKind::Meta {
+                calibration: CALIBRATION,
+                out_of_fold: at("2026-01-05T00:00:00Z"),
+            },
+            fingerprint,
+            0.5,
+        )
     }
 
     /// Opposed sides (`publish_opposed`) and a meta (`meta_model`), valid from the 7th and the 8th.
@@ -2560,7 +2538,7 @@ mod tests {
         publish(dir.path(), &config(), at("2026-01-07T00:00:00Z"));
         let fingerprint = dataset(dir.path(), &config()).fingerprint().to_string();
         let mut primary = pair_of(&config(), &fingerprint, (0.5, 0.5), TIED);
-        let StoredLevel::Orthogonal { level, .. } = &mut primary else {
+        let StoredPrimary::Orthogonal { level, .. } = &mut primary else {
             panic!("{primary:?}");
         };
         level.manifest.fingerprint = "f".repeat(64);
@@ -2793,12 +2771,7 @@ Meta model scores, out of sample, over the span
 
     fn with_meta() -> ModelConfig {
         let mut config = config();
-        config.levels.meta = Some(level(
-            48,
-            NetR {
-                margin: Margin::Single(R::new(0.3)),
-            },
-        ));
+        config.meta = Some(meta_level(48, R::new(0.3)));
         config
     }
 
@@ -3046,15 +3019,9 @@ Meta model scores, out of sample, over the span
                 .build()
         };
         let margins = if one_sided {
-            Margins {
-                long: Some(SideMargin::Any),
-                short: None,
-            }
+            Margins::one(Side::Long, SideMargin::Any)
         } else {
-            Margins {
-                long: Some(SideMargin::Any),
-                short: Some(SideMargin::Any),
-            }
+            Margins::both(SideMargin::Any, SideMargin::Any)
         };
         let window_days = 10_i64;
         let total_days = 32_i64;
@@ -3069,28 +3036,26 @@ Meta model scores, out of sample, over the span
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .levels(Levels {
-                primary: LevelConfig::builder()
-                    .label(Label::NetR(NetR {
-                        margin: Margin::PerSide(margins),
-                    }))
+            .primary(
+                LevelConfig::builder()
+                    .label(PrimaryLabel::NetR { margin: margins })
                     .window(SignedDuration::from_hours(24 * window_days))
                     .min_horizons(50)
                     .learner(LearnerConfig::Ridge(RidgeConfig::builder().build()))
                     .build(),
-                meta: Some(
-                    LevelConfig::builder()
-                        .label(Label::NetR(NetR {
-                            margin: Margin::Single(R::new(0.03)),
-                        }))
-                        .window(SignedDuration::from_hours(24 * window_days))
-                        .min_horizons(50)
-                        .learner(LearnerConfig::Ridge(
-                            RidgeConfig::builder().objective(objective).build(),
-                        ))
-                        .build(),
-                ),
-            })
+            )
+            .meta(
+                LevelConfig::builder()
+                    .label(MetaLabel::NetR {
+                        margin: R::new(0.03),
+                    })
+                    .window(SignedDuration::from_hours(24 * window_days))
+                    .min_horizons(50)
+                    .learner(LearnerConfig::Ridge(
+                        RidgeConfig::builder().objective(objective).build(),
+                    ))
+                    .build(),
+            )
             .build();
         let bp = ModelBlueprint::new(StrategyId::from(STRATEGY), features, config, requirements())
             .unwrap();

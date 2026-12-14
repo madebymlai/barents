@@ -824,9 +824,9 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
+            config::{Margins, ModelConfig, SideMargin},
             decide::FeatureRow,
-            deciding::testing::net_r,
+            deciding::testing::primary_net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
         },
         strategy::{
@@ -925,15 +925,10 @@ mod tests {
             .decision(rule)
             .target(target)
             .dataset(venue)
-            .levels(Levels {
-                primary: net_r(NetR {
-                    margin: Margin::PerSide(Margins {
-                        long: Some(SideMargin::AtLeast(R::new(0.0))),
-                        short: Some(SideMargin::AtLeast(R::new(0.0))),
-                    }),
-                }),
-                meta: None,
-            })
+            .primary(primary_net_r(Margins::both(
+                SideMargin::AtLeast(R::new(0.0)),
+                SideMargin::AtLeast(R::new(0.0)),
+            )))
             .build();
         ModelBlueprint::new(StrategyId::from(strategy), features, config, requirements).unwrap()
     }

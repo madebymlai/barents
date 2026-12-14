@@ -1,9 +1,9 @@
 //! Meta-labeling. The primary's models pick the side of a trade, and a meta model decides whether
 //! to take it.
 //!
-//! `deciding` picks the side by each side's calibrated expected R from the primary's pair
-//! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
-//! input is the features it reads (`features::LevelFeatures`), then the picked side's payoff
+//! `deciding` picks the side by each side's calibrated expected R from the primary
+//! (`store::LoadedPrimary::expect`, `payoff::pick`). The meta decides only when a side is picked.
+//! Its input is the features it reads (`projection::MetaProjection`), then the picked side's payoff
 //! features, then the side picked, the standardized side call signed by the side and the
 //! standardized level (`PICKED_FEATURES`).
 //!
@@ -26,19 +26,19 @@
 //!
 //! There are two levels at most: a meta section has no meta of its own (`config`).
 
-use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::LevelFeatures};
+use super::{dataset::DatasetRow, earnings::Example, payoff::Picked, projection::MetaProjection};
 
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
 /// Each row on which `pick` picks a side gives one example. It holds the meta's row of the pick
-/// (`LevelFeatures::meta_row`), the trade on that side with its unit, and the pick's `E'`.
+/// (`MetaProjection::row`), the trade on that side with its unit, and the pick's `E'`.
 ///
 /// # Errors
 ///
 /// Returns an error if `pick` fails.
 pub(super) fn examples(
     rows: &[&DatasetRow],
-    features: &LevelFeatures,
+    projection: &MetaProjection,
     mut pick: impl FnMut(&DatasetRow) -> anyhow::Result<Option<Picked>>,
 ) -> anyhow::Result<Vec<Example>> {
     let mut examples = vec![];
@@ -47,7 +47,7 @@ pub(super) fn examples(
         let Some(picked) = pick(row)? else {
             continue;
         };
-        let meta_row = features.meta_row(&row.features, row.payoffs(), picked);
+        let meta_row = projection.row(&row.features, row.payoffs(), picked);
         examples.push(Example::on(row, picked, meta_row));
     }
     Ok(examples)
@@ -92,9 +92,9 @@ mod tests {
         }
     }
 
-    /// The meta's features: the last mid alone.
-    fn meta_features() -> LevelFeatures {
-        features().level(Level::Meta)
+    /// The meta's projection: the last mid and one payoff column.
+    fn meta_projection() -> MetaProjection {
+        MetaProjection::new(features().level(Level::Meta), &["spread_r".to_string()])
     }
 
     fn picked(side: Side) -> Picked {
@@ -119,7 +119,7 @@ mod tests {
         ];
         let mut picks = [None, Some(picked(Side::Long)), Some(picked(Side::Short))].into_iter();
 
-        let examples = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
+        let examples = examples(&rows.iter().collect::<Vec<_>>(), &meta_projection(), |_| {
             Ok(picks.next().unwrap())
         })
         .unwrap();
@@ -135,7 +135,7 @@ mod tests {
     fn a_pick_failing_fails_the_metas_examples() {
         let rows = [row("2026-01-06T08:00:00Z")];
 
-        let err = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
+        let err = examples(&rows.iter().collect::<Vec<_>>(), &meta_projection(), |_| {
             anyhow::bail!("the model fails to predict")
         })
         .unwrap_err();

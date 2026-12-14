@@ -71,6 +71,7 @@ const GAUSS_LEGENDRE: [(f64, f64); 12] = [
 /// A line, `alpha + beta x`, with the mean and population standard deviation of the predictions it
 /// was fitted on (`z`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Line {
     pub alpha: f64,
     pub beta: f64,
@@ -119,6 +120,7 @@ impl Line {
 /// A slope through the mean of its predictions, `beta (x - center)`, with their population
 /// standard deviation (`z`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CenteredSlope {
     /// The mean of the predictions it was fitted on.
     pub center: f64,
@@ -166,6 +168,7 @@ impl CenteredSlope {
 /// The calibration of a two-sided primary: the level `C' = alpha_C + beta_C C` of its level
 /// model and the side call `D' = beta_D (D - center)` of its side-call model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ksplit {
     /// The line of the level.
     pub level: Line,

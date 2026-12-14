@@ -19,15 +19,16 @@ use crate::{
         blueprint::ModelBlueprint,
         calibration::{CenteredSlope, Ksplit, Line},
         config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            Level, LevelConfig, Margins, MetaConfig, MetaLabel, ModelConfig, PrimaryConfig,
+            PrimaryLabel, SideMargin,
         },
         dataset::DatasetVenue,
         decide::DecisionRule,
         features::{FeatureSet, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
+        projection::{MetaProjection, PairProjection, SideProjection},
         store::{
-            ModelCalibration, ModelManifest, ModelRole, ModelStore, Probe, StoredLevel,
-            StoredModel, StoredModelSet,
+            ModelKind, ModelManifest, ModelStore, Probe, StoredModel, StoredModelSet, StoredPrimary,
         },
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
     },
@@ -111,10 +112,20 @@ pub(crate) enum Predicting {
     Both { level: f64, side_call: f64 },
 }
 
-/// A level labeled with the net R `rule`, its window 48 hours.
-pub(crate) fn net_r(rule: NetR) -> LevelConfig {
+/// A primary level labeled with `margin`, its window 48 hours.
+pub(crate) fn primary_net_r(margin: Margins) -> PrimaryConfig {
     LevelConfig::builder()
-        .label(Label::NetR(rule))
+        .label(PrimaryLabel::NetR { margin })
+        .window(SignedDuration::from_hours(48))
+        .min_horizons(1)
+        .learner(LearnerConfig::Baseline {})
+        .build()
+}
+
+/// A meta level labeled with `margin`, its window 48 hours.
+pub(crate) fn meta_net_r(margin: R) -> MetaConfig {
+    LevelConfig::builder()
+        .label(MetaLabel::NetR { margin })
         .window(SignedDuration::from_hours(48))
         .min_horizons(1)
         .learner(LearnerConfig::Baseline {})
@@ -150,39 +161,32 @@ pub(crate) fn config() -> ModelConfig {
         )
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .levels(Levels {
-            primary: net_r(NetR {
-                margin: Margin::PerSide(Margins {
-                    long: Some(SideMargin::AtLeast(R::new(0.0))),
-                    short: None,
-                }),
-            }),
-            meta: None,
-        })
+        .primary(primary_net_r(Margins::one(
+            Side::Long,
+            SideMargin::AtLeast(R::new(0.0)),
+        )))
         .build()
 }
 
 pub(crate) fn both_sides() -> ModelConfig {
     let mut config = config();
-    config.levels.primary.label = Label::NetR(NetR {
-        margin: Margin::PerSide(Margins {
-            long: Some(SideMargin::AtLeast(R::new(0.0))),
-            short: Some(SideMargin::AtLeast(R::new(0.0))),
-        }),
-    });
+    config.primary.label = PrimaryLabel::NetR {
+        margin: Margins::both(
+            SideMargin::AtLeast(R::new(0.0)),
+            SideMargin::AtLeast(R::new(0.0)),
+        ),
+    };
     config
 }
 
 /// A filtering meta from 0.15R.
-pub(crate) fn meta() -> LevelConfig {
-    net_r(NetR {
-        margin: Margin::Single(R::new(0.15)),
-    })
+pub(crate) fn meta() -> MetaConfig {
+    meta_net_r(R::new(0.15))
 }
 
-pub(crate) fn with_meta(meta: LevelConfig) -> ModelConfig {
+pub(crate) fn with_meta(meta: MetaConfig) -> ModelConfig {
     let mut config = config();
-    config.levels.meta = Some(meta);
+    config.meta = Some(meta);
     config
 }
 
@@ -252,45 +256,52 @@ pub(crate) fn model_set_of(
     primary: Predicting,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
-    let model = |role, prediction| Box::new(baseline_for(features, config, role, prediction));
+    let model = |kind, prediction| Box::new(baseline_for(features, config, kind, prediction));
     StoredModelSet {
         valid_from: at(valid_from),
-        levels: Levels {
-            primary: match primary {
-                Predicting::One(side, tenths) => {
-                    StoredLevel::One(model(ModelRole::of(side), r(tenths)))
-                }
-                Predicting::Both { level, side_call } => StoredLevel::Orthogonal {
-                    level: model(ModelRole::Level, level),
-                    side_call: model(ModelRole::SideCall, side_call),
-                    calibration: UNCHANGED,
-                },
+        primary: match primary {
+            Predicting::One(side, tenths) => StoredPrimary::OneSide {
+                side,
+                model: model(ModelKind::one_side(side, AS_PREDICTED), r(tenths)),
             },
-            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+            Predicting::Both { level, side_call } => StoredPrimary::Orthogonal {
+                level: model(ModelKind::Level {}, level),
+                side_call: model(ModelKind::SideCall {}, side_call),
+                calibration: UNCHANGED,
+            },
         },
+        meta: meta.map(Box::new),
     }
 }
 
-/// A baseline of `config`'s primary model of `role` that predicts `prediction` whatever the row,
-/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
-/// `CALIBRATION`.
+/// A baseline of `config`'s model of `kind` that predicts `prediction` whatever the row, probed on
+/// one row.
 pub(crate) fn baseline_for(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
-    role: ModelRole,
+    kind: ModelKind,
     prediction: f64,
 ) -> StoredModel {
-    let (payoff, primary) = (config.target.payoff_names(), features.level(Level::Primary));
-    let (names, calibration) = match role {
-        ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
-        ModelRole::Long | ModelRole::Short => (
-            primary.side_names(&payoff),
-            Some(ModelCalibration::Line(AS_PREDICTED)),
-        ),
-        ModelRole::Meta => (
-            primary.side_names(&payoff),
-            Some(ModelCalibration::Centered(CALIBRATION)),
-        ),
+    let payoff = config.target.payoff_names();
+    let names = match kind {
+        ModelKind::Level {} | ModelKind::SideCall {} => {
+            PairProjection::new(features.level(Level::Primary), &payoff)
+                .names()
+                .to_vec()
+        }
+        ModelKind::Long { .. } => {
+            SideProjection::new(features.level(Level::Primary), Side::Long, &payoff)
+                .names()
+                .to_vec()
+        }
+        ModelKind::Short { .. } => {
+            SideProjection::new(features.level(Level::Primary), Side::Short, &payoff)
+                .names()
+                .to_vec()
+        }
+        ModelKind::Meta { .. } => MetaProjection::new(features.level(Level::Meta), &payoff)
+            .names()
+            .to_vec(),
     };
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![prediction]).unwrap();
@@ -315,12 +326,10 @@ pub(crate) fn baseline_for(
             .unwrap()
             .to_string(),
             feature_names: names,
-            calibration,
             target: config.target,
-            role,
-            learner: config.levels.primary.learner,
+            kind,
+            learner: config.primary.learner,
             baseline: prediction,
-            out_of_fold: None,
             probes: vec![Probe {
                 prediction: model.predict(&probe).unwrap(),
                 row: probe,
@@ -336,17 +345,15 @@ pub(crate) fn meta_baseline(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names = features
-        .level(Level::Meta)
-        .meta_names(&config.target.payoff_names());
-    let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
-    let mut meta = baseline_for(features, config, ModelRole::Meta, r(tenths));
-    meta.manifest.feature_names = names;
+    let mut meta = baseline_for(
+        features,
+        config,
+        ModelKind::Meta {
+            calibration: CALIBRATION,
+            out_of_fold: at("2026-10-20T00:00:00Z"),
+        },
+        r(tenths),
+    );
     meta.manifest.probes.clear();
-    meta.model = LearnerConfig::Baseline {}
-        .fit(&set)
-        .unwrap()
-        .save()
-        .unwrap();
     meta
 }

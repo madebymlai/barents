@@ -18,10 +18,10 @@
 //! Then the mode decides what happens:
 //!
 //! - `Mode::Backtest`, `Mode::Live`: takes the latest model set valid at the decision
-//!   (`store::ModelSet`). The primary's pair predicts each side's calibrated R on its level's row
-//!   of the decision and the target the decision sets (`store::Pair::expect`,
+//!   (`store::ModelSet`). The primary predicts each side's calibrated R on its level's row
+//!   of the decision and the target the decision sets (`store::LoadedPrimary::expect`,
 //!   `targets::TargetSetter`). The handle returns the `Decision` of the
-//!   side whose expected R clears its margin, the larger if both do (`payoff::pick`). It returns
+//!   side whose expected R clears its margin, the larger if both do (`payoff::Picked::among`). It returns
 //!   one only while the strategy has no working order or open position on the traded instrument.
 //!   The handle sends no order and reads no equity. The strategy sends `Decision::trade` through
 //!   `strategy::orders`, at a stake of its own. The models see the target at the reference stake
@@ -35,7 +35,7 @@
 //!
 //! With a meta model (`model::meta`), the handle takes the trade of the picked side only if the
 //! meta model's calibrated expected net R on that row is at least its margin
-//! (`config::Margin::Single`). Every model set of a strategy with a meta holds one.
+//! (`config::MetaLabel::NetR`). Every model set of a strategy with a meta holds one.
 //!
 //! A model set is swapped in only inside `decide`, before it predicts, and always whole. No
 //! decision mixes two model sets, or a meta with the primary of another train. The store must be
@@ -971,7 +971,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Label, Margin, Margins, ModelConfig, NetR, SideMargin},
+            config::{Margins, ModelConfig, PrimaryLabel, SideMargin},
             decide::FeatureRow,
             deciding::testing::{
                 AUD, GOLD, Predicting, STRATEGY, at, baseline, blueprint_of, both_sides, config,
@@ -1570,12 +1570,9 @@ mod tests {
             limit: SignedDuration::from_hours(2),
             atr: None,
         };
-        config.levels.primary.label = Label::NetR(NetR {
-            margin: Margin::PerSide(Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.3))),
-                short: None,
-            }),
-        });
+        config.primary.label = PrimaryLabel::NetR {
+            margin: Margins::one(Side::Long, SideMargin::AtLeast(R::new(0.3))),
+        };
         config
     }
 
@@ -1622,12 +1619,12 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         let mut config = bracket_config(10);
-        config.levels.primary.label = Label::NetR(NetR {
-            margin: Margin::PerSide(Margins {
-                long: Some(SideMargin::AtLeast(R::new(0.3))),
-                short: Some(SideMargin::AtLeast(R::new(0.3))),
-            }),
-        });
+        config.primary.label = PrimaryLabel::NetR {
+            margin: Margins::both(
+                SideMargin::AtLeast(R::new(0.3)),
+                SideMargin::AtLeast(R::new(0.3)),
+            ),
+        };
         // The long expects 0.1R and the short 0.5R
         let primary = Predicting::Both {
             level: 0.3,
@@ -1716,7 +1713,7 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = on_a_half_tick(at("2026-10-22T12:00:00Z"));
         let mut config = half_tick_config();
-        config.levels.primary.label = both_sides().levels.primary.label;
+        config.primary.label = both_sides().primary.label;
         // The long expects -0.3R and the short 0.3R
         let primary = Predicting::Both {
             level: 0.0,

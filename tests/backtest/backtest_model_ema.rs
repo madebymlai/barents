@@ -26,7 +26,9 @@ use barents::{
         handle::Mode,
         launcher::{Launcher, RetrainActor, Retrained},
         learner::TrainingSet,
-        store::{ModelRole, ModelStore, StoredModel},
+        projection::SideProjection,
+        store::{ModelKind, ModelStore, StoredModel},
+        targets::Side,
     },
     strategy::{
         Part, Runnable,
@@ -51,7 +53,7 @@ use tempfile::TempDir;
 use ustr::Ustr;
 
 use crate::common::{
-    dataset::{baseline_stored, model_set, r, walk},
+    dataset::{AS_PREDICTED, baseline_stored, model_set, r, walk},
     ic,
 };
 
@@ -182,15 +184,21 @@ fn publish_with(models: &Path, at: Timestamp, change: impl FnOnce(&mut StoredMod
     let config = ModelEmaConfig::load(CONFIG).unwrap();
     let blueprint = config.blueprint().unwrap().unwrap();
     let features = ModelEmaParams::features(&config).unwrap().unwrap();
-    let names = features
-        .level(Level::Primary)
-        .side_names(&config.model().target.payoff_names());
+    let names = SideProjection::new(
+        features.level(Level::Primary),
+        Side::Long,
+        &config.model().target.payoff_names(),
+    )
+    .names()
+    .to_vec();
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(6)]).unwrap();
     let mut model = baseline_stored(
         blueprint.fingerprint().unwrap().to_string(),
         names,
         &config.model(),
-        ModelRole::Long,
+        ModelKind::Long {
+            calibration: AS_PREDICTED,
+        },
         &set,
     );
     change(&mut model);
@@ -792,10 +800,10 @@ fn refused(
     (stdout, stderr)
 }
 
-/// A config is refused at load, naming the key, if it declares the holdout, its minimums, a
-/// calibration or `min_rows`, lacks `min_horizons`, sets it below one, sets a level's key of the
-/// flat layout, naming where it now goes, or pairs a primary with a meta's rule. `train` refuses
-/// it before any replay, so no store is made.
+/// A config is refused at load, naming the key, if it declares an unknown key (such as holdout,
+/// calibration, `min_rows`, or a level's key at the wrong table), lacks `min_horizons`, sets it
+/// below one, or gives a primary a scalar margin. `train` refuses it before any replay, so no
+/// store is made.
 #[rstest]
 #[case::a_holdout(
     replaced("min_horizons = 1", "min_horizons = 1\n    holdout = \"12h\""),
@@ -813,15 +821,15 @@ fn refused(
 #[case::a_minimum_of_no_horizon(of_min_horizons(0), "model.primary.min_horizons")]
 #[case::a_min_rows(
     replaced("min_horizons = 1", "min_rows = 1"),
-    "`min_rows` is now `min_horizons`"
+    "unknown field `min_rows`"
 )]
 #[case::a_calibration(
     replaced("min_horizons = 1", "min_horizons = 1\n    calibration = \"12h\""),
-    "`calibration` is no key"
+    "unknown field `calibration`"
 )]
 #[case::a_flat_window(
     replaced("retrain = \"24h\"", "retrain = \"24h\"\n    window = \"46h\""),
-    "[model.primary]"
+    "unknown field `window`"
 )]
 #[case::a_primary_with_a_margin(
     replaced("margin = { long = \"any\" }", "margin = \"-1e9R\""),
@@ -829,7 +837,7 @@ fn refused(
 )]
 #[case::a_metas_flat_margin(
     with_meta_section(&META.replace("label = { net_r = { margin = \"-1e9R\" } }", "margin = \"-1e9R\"")),
-    "label = { net_r = { margin"
+    "unknown field `margin`"
 )]
 #[case::a_meta_holdout(with_meta_section(&format!("{META}    holdout = \"6h\"\n")), "unknown field `holdout`")]
 #[case::a_meta_minimum_of_trades(
@@ -850,11 +858,11 @@ fn refused(
 )]
 #[case::a_meta_min_rows(
     with_meta_section(&META.replace("min_horizons = 1", "min_rows = 1")),
-    "`min_rows` is now `min_horizons`"
+    "unknown field `min_rows`"
 )]
 #[case::a_meta_calibration(
     with_meta_section(&format!("{META}    calibration = \"6h\"\n")),
-    "`calibration` is no key"
+    "unknown field `calibration`"
 )]
 fn a_config_of_the_old_acceptance_or_without_room_to_fit_is_refused_at_load_naming_the_key(
     #[case] config: String,

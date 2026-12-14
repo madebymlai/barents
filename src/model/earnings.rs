@@ -21,7 +21,7 @@ use nautilus_analysis::{
 use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
-use super::{dataset::DatasetRow, deciding::Picked};
+use super::{dataset::DatasetRow, payoff::Picked};
 use crate::strategy::risk::R;
 
 /// The multiple of the commission that the stressed earnings use.
