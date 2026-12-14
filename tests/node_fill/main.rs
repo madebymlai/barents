@@ -548,6 +548,7 @@ fn fake_client(venue: &Rc<RefCell<FakeVenue>>, name: &'static str) -> NodeClient
     NodeClient {
         factory: Box::new(FakeFactory(Rc::clone(venue), name)),
         config: Box::new(FakeConfig),
+        book_depth: std::num::NonZeroUsize::new(10),
     }
 }
 
@@ -1114,4 +1115,37 @@ fn bars_and_funding_are_asked_a_day_a_request_and_written_back_under_their_serie
             .unwrap();
         assert_eq!(lacking, [], "{data_type}");
     }
+}
+
+#[rstest]
+fn a_book_depth_request_on_a_client_without_book_depth_fails_naming_the_instrument() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = FakeVenue::new(Answer::Data);
+    let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+    let slices = reading(NautilusDataType::OrderBookDepth).slices(ts(FRI), ts(SAT));
+    let requests = missing(&catalog, &slices).unwrap();
+    let mut node = NodeFill::new();
+    node.add(
+        NodeClient {
+            factory: Box::new(FakeFactory(Rc::clone(&venue), "NO-DEPTH")),
+            config: Box::new(FakeConfig),
+            book_depth: None,
+        },
+        &requests,
+        |_| Windows::Every(DAY),
+    );
+    let _turn = barents::live::node::turn();
+    let err = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let fill = node.run(dir.path(), || Rc::new(RefCell::new(LiveClock::default())));
+            tokio::time::timeout(Duration::from_secs(60), fill).await
+        })
+        .expect("the fill ends within a minute")
+        .unwrap_err();
+
+    let err = format!("{err:#}");
+    assert!(err.contains("NO-DEPTH") && err.contains(GCZ26), "{err}");
 }

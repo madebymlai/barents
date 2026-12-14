@@ -129,6 +129,7 @@ fn fill_bond_yields(dir: &Path) {
         NodeClient {
             factory: Box::new(LseDataClientFactory::new()),
             config: Box::new(config),
+            book_depth: None,
         },
         &[],
         &requests,

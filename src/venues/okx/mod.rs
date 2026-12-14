@@ -33,7 +33,6 @@ use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rust_decimal::Decimal;
 
 use self::account::Account;
-use super::{HistorySource, Row};
 use crate::{
     catalog::{FillData, FillRequest, NodeClient, missing},
     strategy::requirements::{CatalogSeries, SeriesSlice, TickSeries},
@@ -230,6 +229,7 @@ pub fn node_client(instrument_ids: &[InstrumentId]) -> anyhow::Result<NodeClient
             instrument_families: Some(families),
             ..Default::default()
         }),
+        book_depth: BOOK.depth,
     })
 }
 
@@ -298,11 +298,7 @@ struct Contract {
 
 impl Contract {
     fn of(id: InstrumentId) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            Row::of(id.venue).history == HistorySource::Okx,
-            "{id} is not on {}",
-            *OKX_VENUE
-        );
+        anyhow::ensure!(id.venue == *OKX_VENUE, "{id} is not on {}", *OKX_VENUE);
         let symbol = id.symbol.inner().as_str();
         let inst_type = okx_instrument_type_from_symbol(symbol);
         anyhow::ensure!(
