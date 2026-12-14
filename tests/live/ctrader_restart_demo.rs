@@ -20,11 +20,11 @@
 
 use std::{cell::RefCell, path::PathBuf, process::Command, rc::Rc, time::Duration};
 
-use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory};
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{requirements::DataRequirements, warmup::Warmup},
 };
+use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory};
 use jiff::SignedDuration;
 use nautilus_common::{
     actor::DataActor, cache::Cache, clients::ExecutionClient, clock::VirtualClock,
@@ -54,9 +54,9 @@ use crate::{
     demo_broker::{DemoBroker, opted_in},
 };
 
-const PHASE: &str = "HELIX_CTRADER_RESTART_PHASE";
-const STATE: &str = "HELIX_CTRADER_RESTART_STATE";
-const TRADER: &str = "HELIX_CTRADER_RESTART_TRADER";
+const PHASE: &str = "BARENTS_CTRADER_RESTART_PHASE";
+const STATE: &str = "BARENTS_CTRADER_RESTART_STATE";
+const TRADER: &str = "BARENTS_CTRADER_RESTART_TRADER";
 
 /// How long `Observe` lets the node run: past startup reconciliation, three open-order checks and a
 /// position check (`live::node`'s intervals, 10 s and 30 s).
@@ -174,7 +174,7 @@ async fn a_bracket_held_over_a_restart_comes_back_as_it_was() {
     ) else {
         return;
     };
-    let run = Run::new("HELIXTEST-103");
+    let run = Run::new("BARENTSTEST-103");
     run.phase(Step::Open {
         distance: 30.0,
         reduce: false,
@@ -215,7 +215,7 @@ async fn a_bracket_leg_filled_while_the_node_was_down_fills_by_its_deal() {
     ) else {
         return;
     };
-    let run = Run::new("HELIXTEST-104");
+    let run = Run::new("BARENTSTEST-104");
     run.phase(Step::Open {
         distance: 2.0,
         reduce: false,
@@ -272,7 +272,7 @@ async fn a_leg_hit_after_a_partial_close_fills_what_is_left() {
     ) else {
         return;
     };
-    let run = Run::new("HELIXTEST-107");
+    let run = Run::new("BARENTSTEST-107");
     run.phase(Step::Open {
         distance: 2.0,
         reduce: true,
@@ -333,7 +333,7 @@ async fn a_market_order_in_flight_when_the_node_died_fills_by_its_deal() {
     ) else {
         return;
     };
-    let run = Run::new("HELIXTEST-106");
+    let run = Run::new("BARENTSTEST-106");
     run.crash();
     let crashed = run.saved();
     run.phase(Step::Observe);
@@ -417,7 +417,7 @@ async fn connected(broker: &DemoBroker) -> Box<dyn ExecutionClient> {
     let factory = CTraderExecutionClientFactory::new(&config);
     let mut client = factory
         .create(
-            TraderId::from("HELIXTEST-105"),
+            TraderId::from("BARENTSTEST-105"),
             factory.name(),
             &config,
             cache.clone().into(),

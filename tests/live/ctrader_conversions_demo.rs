@@ -15,7 +15,7 @@
 
 use std::{cell::RefCell, process::Command, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{
         conversions::Rates, ema::EmaCrossConfig, subscriptions::Subscriptions, warmup::Warmup,
@@ -40,7 +40,7 @@ use nautilus_trading::{
 
 use crate::{common, demo_broker::opted_in};
 
-const TRADER: &str = "HELIXTEST-108";
+const TRADER: &str = "BARENTSTEST-108";
 
 #[derive(Debug, Default)]
 struct Record {

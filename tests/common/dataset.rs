@@ -12,7 +12,7 @@
 
 use std::{cell::RefCell, path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
@@ -134,7 +134,7 @@ impl DataActor for ModelProbe {
         Rc::clone(&self.model).start(self)
     }
 
-    helix_trader::model_data_hooks!(model);
+    barents::model_data_hooks!(model);
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if decide::is_decision(event) {
@@ -407,7 +407,14 @@ pub(crate) fn replay_of(
     to: Timestamp,
 ) -> anyhow::Result<Vec<TargetRow>> {
     let rows = SettledRows::default();
-    let (probe, _) = probe(features, config, &Mode::Dataset { rows: rows.clone() });
+    let (probe, _) = probe(
+        features,
+        config,
+        &Mode::Dataset {
+            rows: rows.clone(),
+            deciding_from: Timestamp::UNIX_EPOCH,
+        },
+    );
     backtest(catalog.path(), from, to).run_dataset(probe)?;
     rows.take()
 }
@@ -456,6 +463,7 @@ pub(crate) fn trade_staking(
         &requirements(),
         &Mode::Backtest {
             models: models.to_path_buf(),
+            deciding_from: from,
         },
         account.multiple,
     );
@@ -530,6 +538,7 @@ pub(crate) fn missing() -> FeatureSetBuilder {
 /// `E'` plus it.
 pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
     center: 0.1,
+    scale: 1.0,
     beta: 0.5,
 };
 
@@ -542,6 +551,8 @@ pub(crate) fn r(tenths: usize) -> f64 {
 pub(crate) const AS_PREDICTED: Line = Line {
     alpha: 0.0,
     beta: 1.0,
+    center: 0.0,
+    scale: 1.0,
 };
 
 /// The model set of a one-sided primary, its model `primary`, and `meta` if any.

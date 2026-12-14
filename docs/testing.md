@@ -1,6 +1,6 @@
 # Testing
 
-Tests are helix's executable specification: they document intended behavior, let a refactor proceed with confidence, and catch a regression before it reaches a venue. This standard is Nautilus' testing guide and Rust testing conventions (`docs/developer_guide/testing.md` and `rust.md`, "Testing conventions", in `nautilus_trader`), adapted to helix. The [README](../README.md#tests) says how to run the tests and open the live gates.
+Tests are barents' executable specification: they document intended behavior, let a refactor proceed with confidence, and catch a regression before it reaches a venue. This standard is Nautilus' testing guide and Rust testing conventions (`docs/developer_guide/testing.md` and `rust.md`, "Testing conventions", in `nautilus_trader`), adapted to barents. The [README](../README.md#tests) says how to run the tests and open the live gates.
 
 ## Testing policy
 
@@ -28,13 +28,13 @@ Test layers escalate in parallel. Start at the lowest layer that proves what mat
 | Fuzz test            | Untrusted or adversarial bytes cross an adapter's parser or decoder                |
 | Live acceptance test | Behavior depends on a venue's contract, on its demo or paper account               |
 
-Helix has no fuzz harness yet, its row recording when to add one, and no `proptest` yet: its one property test, the warmup merge's (`strategy::warmup::merge`), draws its cases from a seeded generator (`fastrand`, already in the tree), each failure naming the seed that reproduces it.
+Barents has no fuzz harness yet, its row recording when to add one, and no `proptest` yet: its one property test, the warmup merge's (`strategy::warmup::merge`), draws its cases from a seeded generator (`fastrand`, already in the tree), each failure naming the seed that reproduces it.
 
 ### Projection rule
 
 A module's shape decides which layers pay off. Apply the rule module by module: an adapter crate holds pure parsers and I/O-bound client loops, and each row applies to a different part.
 
-| Module shape                        | Layers that apply                                | Helix example                                                     |
+| Module shape                        | Layers that apply                                | Barents example                                                   |
 | ----------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------- |
 | Pure function, crisp invariants     | Unit, parametrized, property                     | Stake and risk sizing, payoffs, the roll calendar                 |
 | Pure function, no stated invariants | Unit, parametrized, property, fuzz               | Venue payload parsers, config loading                             |
@@ -46,14 +46,14 @@ A module's shape decides which layers pay off. Apply the rule module by module: 
 
 - Add `debug_assert!` only where a test reaches it: release builds strip it, so an unexercised assertion carries no signal.
 - Prefer a property test to hand-written edge cases when the invariant spans a class of inputs. Targeted unit tests stay for known venue pathologies and as reproducers of shrunk counterexamples.
-- A hermetic test replays what a live acceptance test captured rather than repeating it: the live test proves the venue answers so, the hermetic one that helix handles that answer.
+- A hermetic test replays what a live acceptance test captured rather than repeating it: the live test proves the venue answers so, the hermetic one that barents handles that answer.
 - Leave language guarantees to Rust (`Option::is_some` after `Some(..)`, `Vec::len` after `push`), and library logic to its library, as the next section says.
 
 ### Library logic and drift tests
 
-Helix tests its own logic. A library's logic is its owner's to test, and an integration test runs Nautilus' engines only to observe what helix does through them.
+Barents tests its own logic. A library's logic is its owner's to test, and an integration test runs Nautilus' engines only to observe what barents does through them.
 
-A drift test pins a library behavior that helix's code relies on and the library does not promise, so that a pin bump changing it goes red. Write one only when helix's code depends on that behavior and the maintainer has agreed to it, name it `drift_*`, and open its doc comment with the behavior it pins, where in the library's source, and the helix code that relies on it.
+A drift test pins a library behavior that barents' code relies on and the library does not promise, so that a pin bump changing it goes red. Write one only when barents' code depends on that behavior and the maintainer has agreed to it, name it `drift_*`, and open its doc comment with the behavior it pins, where in the library's source, and the barents code that relies on it.
 
 ### Determinism
 
@@ -76,18 +76,18 @@ Script responses at the venue boundary and keep the behavior under test real. Te
 
 When required behavior changes, change the rule, its examples and the code together. An expected outcome follows the contract, never a defect: fix the defect in the same change, or record it in an issue and add the regression example with the fix.
 
-## Helix's seams
+## Barents' seams
 
-Each kind of test observes helix at one seam, from the outermost in:
+Each kind of test observes barents at one seam, from the outermost in:
 
-| Seam                                                                                      | Tests                                                               | What it proves                                                                                                      |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `helix-trader` and its commands, run as the binary (`env!("CARGO_BIN_EXE_helix-trader")`) | `tests/backtest/`, `tests/live/streaming.rs`                        | What an operator gets from a config: a refusal, the exit status, the printed results, the catalog and store written |
-| A backtest, `Backtest::run`, on a fixture catalog (`tests/common/`)                       | `tests/backtest/`                                                   | A strategy's decisions, orders, fills and P&L on Nautilus' own engines                                              |
-| A Nautilus node whose data or execution clients are fakes answering as the venue does     | `tests/node_fill/`, `tests/node_warmup/`, `tests/live/streaming.rs` | What a venue is asked, and what the catalog, cache and indicators receive                                           |
-| An adapter's client against a mock venue peer replaying captured payloads                 | `crates/ctrader` (`src/testing.rs`), `crates/lse/tests/`            | The wire: requests sent, payloads parsed, reconnects and refusals                                                   |
-| A real venue, demo or paper, behind its gate                                              | `tests/live/`                                                       | That the venue still answers as the hermetic tests assume                                                           |
-| A module's public functions                                                               | `mod tests` beside the module                                       | A calculation or transition with enumerable cases                                                                   |
+| Seam                                                                                  | Tests                                                               | What it proves                                                                                                      |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `barents` and its commands, run as the binary (`env!("CARGO_BIN_EXE_barents")`)       | `tests/backtest/`, `tests/live/streaming.rs`                        | What an operator gets from a config: a refusal, the exit status, the printed results, the catalog and store written |
+| A backtest, `Backtest::run`, on a fixture catalog (`tests/common/`)                   | `tests/backtest/`                                                   | A strategy's decisions, orders, fills and P&L on Nautilus' own engines                                              |
+| A Nautilus node whose data or execution clients are fakes answering as the venue does | `tests/node_fill/`, `tests/node_warmup/`, `tests/live/streaming.rs` | What a venue is asked, and what the catalog, cache and indicators receive                                           |
+| An adapter's client against a mock venue peer replaying captured payloads             | `crates/ctrader` (`src/testing.rs`), `crates/lse/tests/`            | The wire: requests sent, payloads parsed, reconnects and refusals                                                   |
+| A real venue, demo or paper, behind its gate                                          | `tests/live/`                                                       | That the venue still answers as the hermetic tests assume                                                           |
+| A module's public functions                                                           | `mod tests` beside the module                                       | A calculation or transition with enumerable cases                                                                   |
 
 A behavior that passes through Nautilus, a fill, a warmup, a route, a bar it builds, is tested through Nautilus' real engines, cache and clock, the stand-ins sitting at the venue alone. A command's own work, reading a config, refusing a run, printing its results, is tested through the binary.
 
@@ -95,7 +95,7 @@ Expected values are worked from outside the code, never laundered: by hand, from
 
 ## Live tests
 
-`tests/live/` is helix's live acceptance layer. Each module runs only with its venue's variables set and passes, saying it was skipped, without them; it may place orders or rotate tokens on a demo or paper account, so read its venue's docs before setting them. One module runs per process (`claim_process`), as a live node takes SIGINT and installs a process-wide tracing subscriber. `streaming` is hermetic and ungated: its nodes run in child processes and its backtest through the binary, so it runs beside any module and in CI. A change to a venue's code runs that venue's live tests, or its pull request says why not, and a live probe's payloads become the fixtures of the hermetic tests.
+`tests/live/` is barents' live acceptance layer. Each module runs only with its venue's variables set and passes, saying it was skipped, without them; it may place orders or rotate tokens on a demo or paper account, so read its venue's docs before setting them. One module runs per process (`claim_process`), as a live node takes SIGINT and installs a process-wide tracing subscriber. `streaming` is hermetic and ungated: its nodes run in child processes and its backtest through the binary, so it runs beside any module and in CI. A change to a venue's code runs that venue's live tests, or its pull request says why not, and a live probe's payloads become the fixtures of the hermetic tests.
 
 ## Property-based testing and fuzzing
 
@@ -105,7 +105,7 @@ A fuzz test feeds an adapter's parser malformed or adversarial bytes; its goal i
 
 ## Running tests
 
-CI runs the suite with `cargo nextest run --workspace --profile ci` and the doc examples with `cargo test --doc --workspace`, as nextest cannot run doctests; doc examples are a maintained test surface. Locally `cargo test` runs both, helix's test binaries passing under either runner; `docs/architecture.md`, "Process constraints", gives the limits of nodes sharing a process.
+CI runs the suite with `cargo nextest run --workspace --profile ci` and the doc examples with `cargo test --doc --workspace`, as nextest cannot run doctests; doc examples are a maintained test surface. Its rust job is skipped when every file a push or pull request changes still exists and builds no Rust, such as docs, Markdown or the pre-commit job's tooling, as [`scripts/plan-ci.bash`](../scripts/plan-ci.bash) lists them. Locally `cargo test` runs both, barents' test binaries passing under either runner; `docs/architecture.md`, "Process constraints", gives the limits of nodes sharing a process.
 
 ## Test style
 
@@ -123,7 +123,7 @@ CI runs the suite with `cargo nextest run --workspace --profile ci` and the doc 
 - Mark every test `#[rstest]`, parametrize with `#[case]`, and mark an async test without cases `#[tokio::test]`.
 - Keep test support behind `#[cfg(test)]` or the crate's `test-support` feature.
 - Load captured payloads from files beside the code that reads them with `include_str!`.
-- Reach for Nautilus' stubs and specs (`equity_aapl`, `TestOrderEventStubs`, `OrderFilledSpec`, from `nautilus_model`'s `test-support`) before fixtures of helix's own.
+- Reach for Nautilus' stubs and specs (`equity_aapl`, `TestOrderEventStubs`, `OrderFilledSpec`, from `nautilus_model`'s `test-support`) before fixtures of barents' own.
 - Leave out Arrange, Act and Assert comments.
 - Compile a strategy's own unit tests under `strategy-tests` alone.
 

@@ -19,12 +19,12 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use clap::{Args, Command, FromArgMatches};
-use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory, CTraderSession};
-use helix_trader::{
+use barents::{
     strategy::requirements::{DataRequirements, TickSeries},
     venues::{HistoryVenueArgs, fill_history},
 };
+use clap::{Args, Command, FromArgMatches};
+use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory, CTraderSession};
 use jiff::Timestamp;
 use nautilus_common::{
     cache::Cache, clock::VirtualClock, factories::ExecutionClientFactory,
@@ -73,6 +73,35 @@ async fn the_demo_account_loads_gold_and_euro_dollar_as_cfds() {
     for (pair, margin) in [(xau, broker.gold_margin()), (eur, broker.eurusd_margin())] {
         assert_eq!((pair.margin_init, pair.margin_maint), (margin, margin));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_demo_account_loads_us500_as_an_index_cfd() {
+    let Some(broker) = opted_in(
+        "the_demo_account_loads_us500_as_an_index_cfd",
+        module_path!(),
+    ) else {
+        return;
+    };
+    let id = broker.us500();
+    let session = CTraderSession::connect(&broker.connection()).await.unwrap();
+
+    let instruments = session.instruments(&[id]).await;
+    session.disconnect().await;
+
+    let instruments = instruments.unwrap();
+    let [InstrumentAny::Cfd(us500)] = instruments.as_slice() else {
+        panic!("not one CFD: {instruments:?}");
+    };
+    println!("{us500:?}");
+    assert_eq!(us500.asset_class, AssetClass::Index);
+    assert_eq!(us500.base_currency, None);
+    assert_eq!(us500.quote_currency, Currency::from("USD"));
+    assert_eq!(us500.size_precision, 1);
+    assert_eq!(us500.size_increment, Quantity::from("0.1"));
+    assert_eq!(us500.lot_size, Some(Quantity::from("1.0")));
+    let margin = broker.us500_margin();
+    assert_eq!((us500.margin_init, us500.margin_maint), (margin, margin));
 }
 
 fn stored(catalog: &mut ParquetDataCatalog, instrument_id: InstrumentId) -> Vec<QuoteTick> {
@@ -194,7 +223,7 @@ async fn the_execution_client_reads_the_hedged_demo_account_and_reconciles_it() 
     let factory = CTraderExecutionClientFactory::new(&config);
     let mut client = factory
         .create(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             factory.name(),
             &config,
             cache.clone().into(),

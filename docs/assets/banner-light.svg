@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 108" width="520" height="108" role="img" aria-label="Barents">
+  <title>Barents</title>
+  <g transform="translate(8, 18)">
+    <polygon points="34,4 64,46 46,46 34,29 22,46 4,46" fill="#1f2328"/>
+    <polygon points="10,56 58,56 48,70 20,70" fill="#0969da"/>
+  </g>
+  <text x="96" y="70" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="62" font-weight="600" letter-spacing="-1.8" fill="#1f2328">Barents</text>
+  <text x="98" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#656d76" letter-spacing="0.1">Systematic trading on NautilusTrader, in Rust</text>
+</svg>

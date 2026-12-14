@@ -5,8 +5,9 @@
 //! - `LSEDGE`: London Strategic Edge's derived series. Each is an index instrument named after its
 //!   LSE market (`GOLD-FUTURES.LSEDGE`: GOLD in `futures`). Trades come from tick slices. Bars come
 //!   from candles, each stamped at its close.
-//! - `GLBX`: contracts on CME Globex, Levels 1 to 3 under Databento's ids (`GCZ26.GLBX`), as
-//!   trades, quotes, book depths and book deltas.
+//! - The CME Group venues (`XCME`, `XCBT`, `XNYM`, `XCEC`): contracts on CME Globex, Levels 1 to
+//!   3 under Databento's ids, each under its exchange's MIC (`GCZ26.XCEC`), as trades, quotes,
+//!   book depths and book deltas.
 //! - `XNAS`: Nasdaq TotalView stocks, Levels 1 to 3 under Databento's ids (`NVDA.XNAS`), with the
 //!   same data.
 //! - `OPRA`: US options under Databento's ids, which are their OSI symbols
@@ -14,12 +15,12 @@
 //!
 //! Live, the client streams the following, through one subscription for each underlying's chain:
 //! - Quotes for `LSEDGE` instruments.
-//! - Levels 1 to 3 for `GLBX` contracts and `XNAS` stocks (quotes, trades, book depths and book
+//! - Levels 1 to 3 for CME Group contracts and `XNAS` stocks (quotes, trades, book depths and book
 //!   deltas).
 //! - Trades for `OPRA` contracts.
 //!
 //! The live node routes the client to those venues (`live_clients`). IB's execution client takes
-//! the orders of `GLBX`, `XNAS` and `OPRA`.
+//! the orders of the CME Group venues, `XNAS` and `OPRA`.
 //!
 //! A contract's definition comes from the definitions source of its row. For `LSEDGE`, the source
 //! is the catalog alone, written by hand, because LSE publishes none. The data engine answers a
@@ -34,34 +35,33 @@
 use std::num::NonZeroUsize;
 
 use ::lse::{
-    LseDataClientConfig, LseDataClientFactory,
+    CmeGroupVenue, LseDataClientConfig, LseDataClientFactory,
     common::credential::{LseCredential, LseProduct},
-    http::client::LseHttpClient,
+    http::{client::LseHttpClient, export::midnight},
 };
 use anyhow::Context;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_live::config::RoutingConfig;
 use nautilus_model::{
     data::{DEPTH10_LEN, NautilusDataType},
     enums::BookType,
-    identifiers::{InstrumentId, Venue},
+    identifiers::InstrumentId,
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 
 use super::{BookFormat, DefinitionsSource, Row, StreamLimit, databento::DatabentoHistory};
 use crate::{
-    catalog::{FillData, NodeClient, NodeFill, missing, missing_custom},
+    catalog::{FillData, FillRequest, NodeClient, NodeFill, Windows, missing, missing_custom},
     live::node::Clients,
     option_series::OptionSeries,
     strategy::requirements::{CustomSlice, SeriesSlice},
 };
 
-// The client asks LSE for one UTC day per export, whatever the window
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 
 /// The book format the adapter's data client streams and serves (`venues::book_format`).
 ///
-/// Deltas come from an L3_MBO book, with orders at Level 3 by id. The book type a subscription
+/// Deltas come from an `L3_MBO` book, with orders at Level 3 by id. The book type a subscription
 /// names does not matter (`subscribe_book_deltas`, `crates/lse/src/data.rs:601-605`, reads none;
 /// `request_book_deltas`, `:781`). Depth snapshots are ten levels a side, Level 2, the only depth
 /// the client serves. Any other depth fails, naming it (`subscribe_book_depth`, `:556-566`;
@@ -80,9 +80,17 @@ pub(super) const BOOK: BookFormat = BookFormat {
 /// - The data engine answers LSE's definitions from the catalog. If one is missing, it fails,
 ///   naming the instrument, before LSE is asked.
 ///
-/// The series and rows follow. They are asked of the client that `config` configures, which reads
-/// its keys only when the node creates it. The data engine caches each definition, and the client
-/// reads the price precision from it. A custom series has no instrument.
+/// The series and rows follow, each series in `WINDOWS`. They are asked of the client that
+/// `config` configures, which reads its keys only when the node creates it. The data engine caches
+/// each definition, and the client reads the price precision from it. A custom series has no
+/// instrument.
+///
+/// `now` is the time of the node's clock, which the client reads the span LSE has not loaded from
+/// (`lse::http::export::loaded`): the current UTC day, and the day before until LSE holds rows of
+/// it. The client answers a window reaching into that span with a response written to no catalog,
+/// and a window grown over an empty stretch could reach it from days before. So each series is
+/// asked apart from the start of the day before (`apart_from_the_day_before`): the windows before
+/// it are written back, and only those from it are asked again by the next fill.
 ///
 /// # Errors
 ///
@@ -97,6 +105,7 @@ pub(super) async fn add_fill(
     custom: &[CustomSlice],
     config: LseDataClientConfig,
     databento: impl FnOnce() -> anyhow::Result<DatabentoHistory>,
+    now: Timestamp,
 ) -> anyhow::Result<()> {
     let (definitions, requests): (Vec<_>, Vec<_>) =
         missing(catalog, slices)?.into_iter().partition(|request| {
@@ -111,12 +120,47 @@ pub(super) async fn add_fill(
             unreachable!("Databento is asked definitions alone, not {data}")
         });
     }
-    node.add_with_custom(node_client(config), &requests, &custom, period);
+    let requests = apart_from_the_day_before(&requests, midnight(now) - DAY);
+    node.add_with_custom(node_client(config), &requests, &custom, |_| WINDOWS);
     Ok(())
 }
 
-fn period(_data: FillData) -> SignedDuration {
-    DAY
+/// The windows every LSE series is asked in: a UTC day, doubling over an empty stretch up to 32
+/// days (see `NodeFill::add`).
+///
+/// The client asks LSE a window in one export (`lse::http::export`). A series with data each day,
+/// a future's trades or quotes, stays at day windows, so one answer stays a day of rows. An empty
+/// stretch of `n` days costs about `log2(n)` exports rather than `n`, as a strike that never
+/// traded. A window after an empty run is at most twice the run and at most 32 days, so one answer
+/// of a series that starts trading again stays bounded.
+const WINDOWS: Windows = Windows::Growing {
+    first: DAY,
+    longest: SignedDuration::from_hours(32 * 24),
+};
+
+/// Returns `requests`, each series spanning `day_before`, the start of the UTC day before the
+/// current one, split at it into `[from, day_before - 1 ns]` and `[day_before, to]`.
+fn apart_from_the_day_before(requests: &[FillRequest], day_before: Timestamp) -> Vec<FillRequest> {
+    requests
+        .iter()
+        .flat_map(|&request| {
+            let series = !matches!(request.data, FillData::Instrument(_));
+            if series && request.from < day_before && day_before <= request.to {
+                vec![
+                    FillRequest {
+                        to: day_before - SignedDuration::from_nanos(1),
+                        ..request
+                    },
+                    FillRequest {
+                        from: day_before,
+                        ..request
+                    },
+                ]
+            } else {
+                vec![request]
+            }
+        })
+        .collect()
 }
 
 // The client is on no venue, so only requests that name it ask it (see `NodeFill::add`)
@@ -134,7 +178,7 @@ fn node_client(config: LseDataClientConfig) -> NodeClient {
 /// The client reads its keys when the node creates it, before anything connects, and its creation
 /// fails naming the key missing:
 /// - The LSE key for `LSEDGE` and `OPRA`, an `OPRA` option series' chain among them.
-/// - The CME key for `GLBX`, a `GLBX` option series' options among them.
+/// - The CME key for the CME Group venues, their option series' options among them.
 /// - The Nasdaq key for `XNAS`.
 ///
 /// Each option series' underlying is one of the client's option underlyings, so that it streams
@@ -190,7 +234,7 @@ pub(super) async fn stream_limit(config: LseDataClientConfig) -> anyhow::Result<
     })
     .with_context(|| {
         format!(
-            "streaming an option series on GLBX needs the CME key: set {}",
+            "streaming an option series on a CME Group venue needs the CME key: set {}",
             LseProduct::Cme.api_key_var()
         )
     })?;
@@ -204,7 +248,7 @@ pub(super) async fn stream_limit(config: LseDataClientConfig) -> anyhow::Result<
         .await
         .context("asking LSE for the CME key's plan")?;
     Ok(StreamLimit::new(
-        Venue::GLBX(),
+        CmeGroupVenue::all().map(CmeGroupVenue::venue).to_vec(),
         vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
         usage.cme_level_1_contracts()? as usize,
         format!(
@@ -248,7 +292,6 @@ mod tests {
         messages::data::{SubscribeQuotes, SubscribeTrades, UnsubscribeTrades},
     };
     use nautilus_core::{UnixNanos, string::secret::SecretString};
-    use nautilus_databento::loader::DatabentoDataLoader;
     use nautilus_model::{
         data::{Bar, BarType, Data, DataType, NautilusDataType, TradeTick},
         enums::{AggressorSide, OptionKind, RecordFlag},
@@ -275,7 +318,7 @@ mod tests {
     };
 
     const NOSUCH: &str = "NOSUCH-FUTURES.LSEDGE";
-    const GCG27: &str = "GCG27.GLBX";
+    const GCG27: &str = "GCG27.XCEC";
 
     fn at(time: &str) -> Timestamp {
         format!("2026-10-21T{time}Z").parse().unwrap()
@@ -400,6 +443,7 @@ mod tests {
             let peer = databento.expect("Databento asked for a definition");
             DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), peer.url())
         };
+        let _turn = crate::live::node::turn();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -408,6 +452,7 @@ mod tests {
                 if !requirements.options.is_empty() {
                     let options = crate::venues::option_slices(
                         &mut catalog,
+                        &crate::venues::databento::DefinitionFiles::of_catalog(dir),
                         requirements,
                         (from, to),
                         &databento()?,
@@ -423,6 +468,7 @@ mod tests {
                     &requirements.custom_slices(from, to),
                     config,
                     databento,
+                    now,
                 )
                 .await?;
                 node.run(dir, clock_at(now)).await
@@ -1043,7 +1089,7 @@ mod tests {
             Reply::file(US10Y_BOND_YIELDS),
         ]);
         let metadata = us10y().data_type().metadata().cloned();
-        let series = CustomSeries::new("LseRow", "GC.GLBX".to_string(), metadata).unwrap();
+        let series = CustomSeries::new("LseRow", "GC.XCEC".to_string(), metadata).unwrap();
 
         fill_custom(
             dir.path(),
@@ -1379,11 +1425,12 @@ mod tests {
     }
 
     /// Databento defines OG's 3500 put of January 2027 by its raw symbol `OGF7 P3500`, which
-    /// Nautilus' decoder writes `OGF27 P3500.GLBX`, on GCG27. LSE finds it by that name in
+    /// Nautilus' decoder writes `OGF27 P3500.XCEC`, on GCG27. LSE finds it by that name in
     /// `cme_options` and exports its trades by its number a UTC day at a time, as a future's: the
     /// 25th's 21 trades, 15 bought, and none stored on the 26th.
     #[rstest]
-    fn a_glbx_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day() {
+    fn a_cme_group_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day()
+     {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
             Reply::json(PAIRS_CME_OPTIONS_GCG7),
@@ -1508,6 +1555,133 @@ mod tests {
         );
     }
 
+    /// At noon on the 28th the 27th is the day before, which LSE has not loaded while it holds no
+    /// row of it. OG's 3500 put traded on the 25th alone, so the 26th's window, a day from the end
+    /// of the 25th's, would end at the 27th's first instant and go unwritten. The fill asks the
+    /// 25th and 26th apart from the 27th: they are written back, the 27th is not, and the next run
+    /// asks the 27th alone.
+    #[rstest]
+    fn a_fill_reaching_the_day_before_writes_back_the_days_before_it_and_asks_it_again_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start();
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(OGF27_P3500),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+        let window = (november("25T00:00:00"), november("27T23:59:59.999999999"));
+        let first = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
+            Reply::file(OGF27_P3500_TRADES),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let again = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+
+        for lse in [&first, &again] {
+            fill_at(
+                dir.path(),
+                lse,
+                Some(&databento),
+                &requirements,
+                vec![],
+                window,
+                november("28T12:00:00"),
+            )
+            .unwrap();
+        }
+
+        let span = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(
+            exports(&first),
+            [
+                span("2026-11-25T00:00:00Z", "2026-11-26T00:00:00.000000001Z"),
+                span("2026-11-26T00:00:00.000000001Z", "2026-11-27T00:00:00Z"),
+                span("2026-11-27T00:00:00Z", "2026-11-28T00:00:00Z"),
+            ]
+        );
+        assert_eq!(
+            exports(&again),
+            [span("2026-11-27T00:00:00Z", "2026-11-28T00:00:00Z")]
+        );
+        assert_eq!(option_trades(dir.path(), OGF27_P3500).len(), 21);
+    }
+
+    /// OG's 3500 put traded on none of the eight days from the 18th, so after the 18th's window
+    /// each is twice the one before, the fourth clamped to the end: four exports, not eight.
+    #[rstest]
+    fn an_empty_stretch_is_asked_in_windows_doubling_from_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start();
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(OGF27_P3500),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+
+        fill_at(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &requirements,
+            vec![],
+            (november("18T00:00:00"), november("25T23:59:59.999999999")),
+            november("28T12:00:00"),
+        )
+        .unwrap();
+
+        let span = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(
+            exports(&lse),
+            [
+                span("2026-11-18T00:00:00Z", "2026-11-19T00:00:00.000000001Z"),
+                span(
+                    "2026-11-19T00:00:00.000000001Z",
+                    "2026-11-21T00:00:00.000000001Z"
+                ),
+                span(
+                    "2026-11-21T00:00:00.000000001Z",
+                    "2026-11-25T00:00:00.000000001Z"
+                ),
+                span("2026-11-25T00:00:00.000000001Z", "2026-11-26T00:00:00Z"),
+            ]
+        );
+    }
+
+    // Each export's span, of the exports by listing number
+    fn exports(lse: &MockLse) -> Vec<(String, String)> {
+        lse.calls()
+            .iter()
+            .filter(|call| call.param("pair_id").is_some())
+            .map(|call| {
+                (
+                    call.param("from").unwrap().to_string(),
+                    call.param("to").unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
     /// Gold's options of OG and of its third Friday weekly OG3 at their nearest expiry, over 25
     /// November 2026. Databento defines OG's 3500 put of January 2027 (standing for OG's options)
     /// and OG3's 3700 call and put expiring on 18 December, the nearer expiry, so the set: LSE
@@ -1520,7 +1694,7 @@ mod tests {
             options: vec![
                 OptionSeries::new(
                     NautilusDataType::TradeTick,
-                    InstrumentId::from("GC.GLBX"),
+                    InstrumentId::from("GC.XCEC"),
                     vec![
                         OptionProduct::new("OG").unwrap(),
                         OptionProduct::new("OG3").unwrap(),
@@ -1533,7 +1707,7 @@ mod tests {
         }
     }
 
-    /// GCG7 of 2027, `GCG27.GLBX`, the future OG3Z26's options sit on, as GCZ26 is defined but for
+    /// GCG7 of 2027, `GCG27.XCEC`, the future OG3Z26's options sit on, as GCZ26 is defined but for
     /// its id and expiry. No capture of its definition is at hand, so the catalog holds it before
     /// a fill, which answers it from there.
     fn gcg27() -> InstrumentAny {
@@ -1563,16 +1737,8 @@ mod tests {
     }
 
     /// Every definition stored by a fill of the 25th, by id: each contract's earliest, of the 24th,
-    /// the day before the window, and the first contract of each product's answer for the 25th
-    /// again, the record that the 25th was asked (OG3Z26's call and OGF27's put), beside GCG27's.
-    const DEFINED_ON_THE_24TH_AND_25TH: [&str; 6] = [
-        GCG27,
-        OG3Z26_C3700,
-        OG3Z26_C3700,
-        OG3Z26_P3700,
-        OGF27_P3500,
-        OGF27_P3500,
-    ];
+    /// the day before the window, beside GCG27's. The 25th defines none earlier, so it stores none.
+    const DEFINED_ON_THE_24TH: [&str; 4] = [GCG27, OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500];
 
     fn option_definitions(dir: &Path) -> Vec<String> {
         let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
@@ -1620,7 +1786,8 @@ mod tests {
 
     /// LSE's CME stream carries as many contracts at once at Level 1 as LSE's WebSocket
     /// documentation gives the CME key's plan, `cme:liteplus` in its captured usage: 10,000,
-    /// quotes and trades of any GLBX contract counting.
+    /// quotes and trades of any CME Group venue's contract counting together, COMEX's options
+    /// beside CME's future.
     #[tokio::test]
     async fn the_cme_key_s_plan_sets_the_contracts_lse_streams_at_once_at_level_1() {
         let lse = MockLse::start(vec![Reply::json(USAGE_CME_LITEPLUS)]);
@@ -1631,11 +1798,13 @@ mod tests {
 
         let limits = StreamLimits::new(vec![stream_limit(config).await.unwrap()]);
 
-        // Each contract's quotes and trades, and a depth, which Level 1 does not carry
+        // Each contract's quotes and trades, ESZ26's among them, and a depth, which Level 1 does
+        // not carry
         let streamed = |count: usize| -> Vec<(NautilusDataType, InstrumentId)> {
-            (0..count)
-                .flat_map(|strike| {
-                    let id = InstrumentId::from(format!("OGF27 C{strike}.GLBX").as_str());
+            (1..count)
+                .map(|strike| InstrumentId::from(format!("OGF27 C{strike}.XCEC").as_str()))
+                .chain([InstrumentId::from("ESZ26.XCME")])
+                .flat_map(|id| {
                     [
                         (NautilusDataType::QuoteTick, id),
                         (NautilusDataType::TradeTick, id),
@@ -1643,7 +1812,7 @@ mod tests {
                 })
                 .chain([(
                     NautilusDataType::OrderBookDepth,
-                    InstrumentId::from("GCG27.GLBX"),
+                    InstrumentId::from("GCG27.XCEC"),
                 )])
                 .collect()
         };
@@ -1664,7 +1833,7 @@ mod tests {
     }
 
     /// Each product is asked of Databento by its parent symbol a day at a time, Databento's end
-    /// exclusive: both of GLBX's products on the last weekday before the window, Tuesday the 24th,
+    /// exclusive: both of COMEX's products on the last weekday before the window, Tuesday the 24th,
     /// which defines contracts, then each over the window. Every contract it defines is stored.
     /// The set's contracts are filled from LSE alone, their definitions answered from the catalog,
     /// then GCG27, the future they sit on, which LSE holds no trade of here. OG's put, out of the
@@ -1683,7 +1852,7 @@ mod tests {
 
         fill_gold_options(dir.path(), &lse, &databento).unwrap();
 
-        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH_AND_25TH);
+        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH);
         assert_eq!(
             option_trades(dir.path(), OG3Z26_C3700),
             [
@@ -1812,7 +1981,7 @@ mod tests {
                 unreachable!("an option")
             };
             let mut listed = unlisted.clone();
-            listed.id = InstrumentId::from("OGF27 C3500.GLBX");
+            listed.id = InstrumentId::from("OGF27 C3500.XCEC");
             listed.raw_symbol = "OGF7 C3500".into();
             listed.option_kind = OptionKind::Call;
             listed.expiration_ns = "2026-12-28T18:30:00Z".parse::<Timestamp>().unwrap().into();
@@ -1830,7 +1999,7 @@ mod tests {
                 .base_url_ws_cme(stream.url().to_string())
                 .cme_api_key(SecretString::from(CME_API_KEY))
                 .cme_calls_per_minute(NonZeroU32::new(6000).unwrap())
-                .option_underlyings(vec![InstrumentId::from("GC.GLBX")])
+                .option_underlyings(vec![InstrumentId::from("GC.XCEC")])
                 .build();
             let factory = LseDataClientFactory::new();
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -2093,23 +2262,35 @@ mod tests {
         databento: &MockDatabento,
         window: (Timestamp, Timestamp),
     ) -> Vec<(String, String)> {
+        let (defined, asked) = try_define_gold_options(dir, databento, window);
+        defined.unwrap();
+        asked
+    }
+
+    /// Runs `define_gold_options`' step, returning whether it succeeded beside the asks it made.
+    fn try_define_gold_options(
+        dir: &Path,
+        databento: &MockDatabento,
+        window: (Timestamp, Timestamp),
+    ) -> (anyhow::Result<()>, Vec<(String, String)>) {
         let mut catalog = ParquetDataCatalog::new(dir, None, None, None, None);
         let history =
             DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), databento.url())
                 .unwrap();
         let before = databento.calls().len();
-        tokio::runtime::Builder::new_current_thread()
+        let defined = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(crate::venues::option_slices(
                 &mut catalog,
+                &crate::venues::databento::DefinitionFiles::of_catalog(dir),
                 &gold_options_on_the_25th(),
                 window,
                 &history,
             ))
-            .unwrap();
-        databento.calls()[before..]
+            .map(|_| ());
+        let asked = databento.calls()[before..]
             .iter()
             .filter(|call| call.param("schema") == Some("definition"))
             .map(|call| {
@@ -2118,7 +2299,8 @@ mod tests {
                     call.param("start").unwrap().to_string(),
                 )
             })
-            .collect()
+            .collect();
+        (defined, asked)
     }
 
     const THE_24TH: &str = "1795478400000000000";
@@ -2190,31 +2372,87 @@ mod tests {
         };
         assert_eq!(
             (
-                defined_at("OG3Z26 C3725.GLBX"),
-                defined_at("OG3Z26 C3750.GLBX")
+                defined_at("OG3Z26 C3725.XCEC"),
+                defined_at("OG3Z26 C3750.XCEC")
             ),
             (vec![november("26T00:00:00")], vec![november("26T15:00:00")])
         );
     }
 
-    /// A day Databento defines nothing on stores nothing, so it is asked again.
+    /// A day Databento defines nothing on stores no definition, but its answer is kept as each
+    /// product's DBN file of the day, so it is not asked again.
     #[rstest]
-    fn a_day_databento_defines_nothing_on_is_asked_again() {
+    fn a_day_databento_defines_nothing_on_is_not_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, &[THE_26TH]);
         let window = (november("25T00:00:00"), november("26T23:59:59.999999999"));
 
-        define_gold_options(dir.path(), &databento, window);
+        let first = define_gold_options(dir.path(), &databento, window);
         let again = define_gold_options(dir.path(), &databento, window);
 
-        assert_eq!(again, of_both_products(&[THE_26TH]));
+        let window_days = ["OG.OPT", "OG3.OPT"].into_iter().flat_map(|parent| {
+            [THE_25TH, THE_26TH].map(|day| (parent.to_string(), day.to_string()))
+        });
+        assert_eq!(
+            first,
+            of_both_products(&[THE_24TH])
+                .into_iter()
+                .chain(window_days)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(again, []);
+        let files = dir.path().join("databento/GLBX.MDP3");
+        assert!(
+            ["OG.OPT", "OG3.OPT"].iter().all(|parent| files
+                .join(parent)
+                .join("2026-11-26.definition.dbn.zst")
+                .is_file()),
+            "{}",
+            files.display()
+        );
+    }
+
+    /// Databento's gateway timing out a day's ask (504) is asked again, and the fill goes on.
+    #[rstest]
+    fn a_day_databento_s_gateway_times_out_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_refusing_first(GLBX_RANGE_27_NOVEMBER, &[], &[504]);
+
+        let asked = define_gold_options(dir.path(), &databento, the_25th());
+
+        let mut expected = vec![("OG.OPT".to_string(), THE_24TH.to_string())];
+        expected.extend(of_both_products(&[THE_24TH, THE_25TH]));
+        assert_eq!(asked, expected);
+        assert_eq!(
+            option_definitions(dir.path()),
+            [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
+        );
+    }
+
+    /// Databento refusing a day's ask itself (422) fails the fill at once, naming the day, and
+    /// leaves no file of it, so the next fill asks it again.
+    #[rstest]
+    fn a_day_databento_refuses_fails_the_fill_and_keeps_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_refusing_first(GLBX_RANGE_27_NOVEMBER, &[], &[422]);
+
+        let (defined, asked) = try_define_gold_options(dir.path(), &databento, the_25th());
+
+        let err = defined.unwrap_err();
+        assert!(format!("{err:#}").contains("OG.OPT.XCEC"), "{err:#}");
+        assert_eq!(asked, [("OG.OPT".to_string(), THE_24TH.to_string())]);
+        assert!(
+            !dir.path()
+                .join("databento/GLBX.MDP3/OG.OPT/2026-11-24.definition.dbn.zst")
+                .exists()
+        );
     }
 
     /// LSE's quota stops the fill at the put. The next run asks LSE for the put and GCG27, the
     /// future the set sits on, alone, and a third asks for them alone again: Nautilus records an
     /// empty answer only by extending a stored file beside it
     /// (`ParquetDataCatalog::record_empty_coverage`), and neither traded here. The later runs store
-    /// no definition, the first's recording each day it asked.
+    /// no definition, the first's DBN files recording each day it asked.
     #[rstest]
     fn an_option_series_fill_stopped_by_a_quota_resumes_asking_only_what_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -2257,7 +2495,7 @@ mod tests {
         );
         assert_eq!(asked_of_lse(&again), asked_of_lse(&resuming));
         assert_eq!(option_trades(dir.path(), OG3Z26_C3700).len(), 3);
-        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH_AND_25TH);
+        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH);
     }
 
     /// A contract counts from its earliest definition whatever order the windows are filled in:
@@ -2275,21 +2513,16 @@ mod tests {
             Reply::refusal(404, DATA_UNAVAILABLE),
         ]);
         let manifest = env!("CARGO_MANIFEST_DIR");
-        let mut on_the_26th: Vec<InstrumentAny> = DatabentoDataLoader::new(Some(
-            format!("{manifest}/src/venues/databento/publishers.json").into(),
-        ))
-        .unwrap()
-        .load_instruments(
+        let mut on_the_26th: Vec<InstrumentAny> = crate::venues::databento::read_options(
+            &mut crate::venues::databento::datasets().unwrap(),
             Path::new(&format!(
                 "{manifest}/src/venues/databento/test_data/definition_og3z6_c3700_p3700.dbn.zst"
             )),
-            false,
-            false,
-            None,
         )
         .unwrap()
         .into_iter()
-        .filter(|instrument| Instrument::id(instrument) == InstrumentId::from(OG3Z26_C3700))
+        .filter(|contract| contract.id == InstrumentId::from(OG3Z26_C3700))
+        .map(InstrumentAny::OptionContract)
         .collect();
         let InstrumentAny::OptionContract(call) = &mut on_the_26th[0] else {
             panic!("not an option");
@@ -2323,7 +2556,7 @@ mod tests {
     /// The definition is Databento's. Neither client claims a venue, so each request reaches the
     /// client it names.
     #[rstest]
-    fn a_glbx_fill_takes_its_definition_from_databento_and_its_trades_and_quotes_from_lse() {
+    fn a_cme_group_fill_takes_its_definition_from_databento_and_its_trades_and_quotes_from_lse() {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
             Reply::json(PAIRS_GCZ6),
@@ -2456,7 +2689,7 @@ mod tests {
     /// A window past the end of Databento's `GLBX.MDP3`, captured at 09:31:40.093383 on 13 November
     /// 2026.
     #[rstest]
-    fn a_glbx_fill_past_databento_s_dataset_end_asks_its_definition_up_to_that_end() {
+    fn a_cme_group_fill_past_databento_s_dataset_end_asks_its_definition_up_to_that_end() {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
             Reply::json(PAIRS_GCZ6),
@@ -2499,7 +2732,7 @@ mod tests {
         assert_eq!(
             (asked("start"), asked("end")),
             (
-                "2026-11-12T00:00:00Z".parse().unwrap(),
+                "2026-11-06T00:00:00Z".parse().unwrap(),
                 "2026-11-13T09:31:40.093383Z".parse().unwrap()
             )
         );
@@ -2513,10 +2746,63 @@ mod tests {
         );
     }
 
+    /// A gap starting one nanosecond past UTC midnight before a weekend still asks Databento from
+    /// UTC midnight across the preceding weekdays (`#155`).
+    #[rstest]
+    fn a_cme_group_fill_starting_off_utc_midnight_asks_databento_from_utc_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_GCZ6),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let databento = MockDatabento::start();
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(GCZ26),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+
+        fill_from(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &requirements,
+            vec![],
+            (
+                "2018-06-29T00:00:00.000000001Z".parse().unwrap(),
+                "2018-06-30T23:59:59.999999999Z".parse().unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let calls = databento.calls();
+        let definition = calls
+            .iter()
+            .find(|call| call.param("schema") == Some("definition"))
+            .unwrap();
+
+        let asked = |param: &str| {
+            Timestamp::from_nanosecond(definition.param(param).unwrap().parse().unwrap()).unwrap()
+        };
+        assert_eq!(
+            (asked("start"), asked("end")),
+            (
+                "2018-06-25T00:00:00Z".parse().unwrap(),
+                "2018-07-01T00:00:00Z".parse().unwrap()
+            )
+        );
+    }
+
     /// The book depths and deltas of GCZ6 of 2026 over the captured second, as LSE's docs record
     /// them (the adapter's `test_data/`).
     #[rstest]
-    fn a_glbx_fill_takes_its_book_depths_and_deltas_from_lse() {
+    fn a_cme_group_fill_takes_its_book_depths_and_deltas_from_lse() {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
             Reply::json(PAIRS_GCZ6),

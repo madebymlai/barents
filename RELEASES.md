@@ -1,3 +1,76 @@
+# Barents 0.4.0
+
+Released on 2026-12-14 (UTC).
+
+> [!IMPORTANT]
+> Helix Trader has been renamed to **Barents** in this release. The package, crate, CLI binary, Redis resources, and default trader ID are now `barents`, `barents-redis`, and `BARENTS-001` (see **Breaking Changes** below).
+
+### Enhancements
+
+- Added `ZN.XCBT`, `6E.XCME` and `6J.XCME` to the futures roll calendar with the `third-wednesday-of-delivery-month` IMM rule
+- Added `Training::train_over` and `Dataset::prepare` so `train --from --to` replays missing dataset days once across a span with unsettled tail retention
+- Added `Feature::on_roll` and `EventFilter::on_roll` default hooks so multi-root indicators can reset only the rolling root while preserving history
+- Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
+- Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
+- Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which barents' routing table and LSE's client take CME Globex contracts under
+- Added index CFD support (`AssetClass::Index`, `base_currency: None`) to `ctrader` for cash and forward indices, refusing spread-betting and test symbols
+
+### Breaking Changes
+
+- Renamed example strategy `model_option_flow` to `model_options` (`ModelOptions`, `MODEL_OPTIONS-001`, `config/model_options.toml`); update invocations
+- Changed example configs from IC Markets to IB (`GLD.ARCX`, `SPY.ARCX` on 1m `LAST` bars) and updated quick start; refill catalogs and retrain
+- Changed `EmaCross` to skip crosses while a position or order is open on the traded instrument; remove overlap expectations on hedging venues
+- Renamed package, crate, binary, Redis resources and default trader ID from `helix-trader` to `barents` (`BARENTS-001`, `barents-redis`); update invocations
+- Removed `PlainStrategy`, `ModelStrategy`, `ModelPart` and `Visitor::{plain,model}`; implement `Runnable`, `Part::features` and `Visitor::visit`
+- Changed `Mode::Backtest` and `Mode::Dataset` to take `deciding_from: Timestamp`; pass the replay's decision start
+- Changed CME Group contracts' venue from `GLBX` to their exchange's MIC (`GC.XCEC`); rewrite or refill the catalog's CME data, rebuild datasets and models
+- Changed IB contracts loaded other than by id, such as an option chain's, to take their exchange's MIC (`NYSE` is `XNYS`); name such instruments by MIC
+- Changed `StreamLimit::new` to take the venues a limit counts together; pass `vec![venue]` for one
+- Changed calibration's Horseshoe prior global scale from 1 to 2; train again
+- Changed the store version to 19 and `PICKED_FEATURES` to `picked_side`, `signed_side_call_z` and `level_z`; train again
+- Changed `Line`, `CenteredSlope` and `Expected` to carry `center`, `scale`, `level_z` and `side_call_z`; update struct literals
+
+### Fixes
+
+- Fixed `model::decide` freshness to count cached bars of the traded instrument when no feature or tick series updates it
+- Fixed Databento definition requests during catalog fills to align to UTC midnight with a five-weekday lookback within each dataset's range
+- Fixed `ctrader` and `lse` clients to verify live session readiness on `connect`, roll back partial starts and wait for recovering sessions
+- Fixed dataset replays (`Mode::Dataset`) to suppress target brackets before `deciding_from` via `Warmup::backtest`
+- Fixed backtests to warm up over `[start - warmup, end]`, suppress warmup decisions via `Warmup::backtest` and report returns from `--start`
+- Fixed live warmup on futures roots to request historical contract slices and deliver rolls in `ts_init` order across `[now - warmup, now]`
+- Fixed option fills keeping a listing CME ended and relisted under the same symbol, such as 234 `OGF27` strikes in February 2025
+- Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
+- Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
+- Fixed LSE fills asking an empty stretch, such as a strike that never traded, once a day on every refill: it is asked in windows doubling up to 32 days
+- Fixed live recording refusing rows that share the last `ts_init` before a daily promotion: they now reach the catalog together
+
+### Internal Improvements
+
+- Added a root `Makefile` wrapping common build, test, lint, doc, and pre-commit commands
+- Changed the remaining out-of-line unit test files into inline `#[cfg(test)]` modules inside their parent source files
+- Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
+- Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process
+- Changed the workspace lints to Nautilus': `default_trait_access`, `doc_markdown`, `explicit_deref_methods`, `large_digit_groups` and the semicolon lints
+- Changed CI to skip the rust job when every changed file builds no Rust, such as docs or tooling (`scripts/plan-ci.bash`)
+- Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
+- Changed LSE's exports to ask a window in one export, halved when LSE refuses it as too wide, the last two UTC days and book or orders hours apart
+
+### Documentation Updates
+
+- Added `CONTRIBUTING.md` and a Contributing section to the root README
+- Changed the root README to fold the workflow commands into Quick start using the `model_ema` example
+- Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
+- Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
+- Changed the README header to the Barents mark and added the 1611 Arctic chart plate, removing `docs/assets/banner-backup.svg`
+- Changed the documented reasons IB keeps its own catalog writer, after Nautilus' changes in `c09af0cc`
+- Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
+- Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
+- Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references
+- Removed the backtest guide's advice to seed strategy randomness, which no option of barents acts on
+- Changed the warmup merge's docs to cite upstream `nautilus_trader#5779` beside barents#46
+
+---
+
 # Helix Trader 0.3.0
 
 Released on 2026-12-01 (UTC).

@@ -1230,7 +1230,7 @@ mod tests {
 
     fn dispatch() -> Dispatch {
         Dispatch::new(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             AccountId::from("ACMEFX-DEMO"),
             Currency::from("EUR"),
             HashMap::from([(GOLD, gold())]),

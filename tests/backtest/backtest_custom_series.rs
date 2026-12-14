@@ -9,7 +9,7 @@
 
 use std::{cell::RefCell, path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     catalog::{NodeClient, NodeFill, missing_custom},
     model::features::{FeatureSet, LastValueArgs, ReadCustom},
@@ -67,7 +67,7 @@ impl Part for Reader {
 
 const TREASURY: &str = "TREASURY-10Y";
 
-/// Returns the series, loaded after registering helix's custom data types, as the process does at
+/// Returns the series, loaded after registering barents' custom data types, as the process does at
 /// its start.
 fn declared(symbol: &str) -> CustomSeries {
     venues::register_custom_data();
@@ -109,6 +109,7 @@ fn us10y_type() -> DataType {
 /// Fills the catalog in `dir` with the rows known from 00:00 on the 10th to 00:00 on the 13th,
 /// through the node on the 16th.
 fn fill_bond_yields(dir: &Path) {
+    let _turn = barents::live::node::turn();
     let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
     let requests = missing_custom(
         &catalog,

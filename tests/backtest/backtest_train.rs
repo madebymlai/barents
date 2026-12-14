@@ -11,7 +11,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         config::{
             Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,

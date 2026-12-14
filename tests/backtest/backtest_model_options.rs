@@ -1,9 +1,9 @@
-//! The `model_option_flow` strategy's feature (`strategy::model_option_flow`) in a dataset run: the
+//! The `model_options` strategy's feature (`strategy::model_options`) in a dataset run: the
 //! premium of gold's options' trades, signed by side and weighted by Nautilus' delta.
 //!
 //! The catalog holds IC's gold quoted every minute, CME gold's February future GCG27 with one
 //! trade at 3750.00 at 10:00 on Monday 14 December 2026, and OG's January 3700 call
-//! (`OGF27 C3700.GLBX`, on GCG27, expiring at 18:30 on 28 December), defined from 1 December, its
+//! (`OGF27 C3700.XCEC`, on GCG27, expiring at 18:30 on 28 December), defined from 1 December, its
 //! nearest expiry. The option series reads GCG27's trades, the future its member sits on. The call trades bought, two contracts
 //! at 87.1, at 11:00, and sold, one at 92.3, at 15:00.
 //!
@@ -17,13 +17,13 @@
 //! values greeks in single precision (`black_scholes_greeks`, `compute_greeks::<f32>`), so its
 //! flow matches to a relative 1e-5.
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
-    model::{
-        ModelPart,
-        handle::{Mode, SettledRows},
+    model::handle::{Mode, SettledRows},
+    strategy::{
+        Part,
+        model_options::{ModelOptionsConfig, ModelOptionsParams},
     },
-    strategy::model_option_flow::{ModelOptionFlowConfig, ModelOptionFlowParams},
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
@@ -47,7 +47,7 @@ const CONFIG: &str = r#"
     [data]
     series = [
         { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-        { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },
+        { data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 1 },
     ]
     warmup = "6h"
 
@@ -71,8 +71,8 @@ const CONFIG: &str = r#"
     learner = { kind = "fake" }
 "#;
 
-const GCG27: &str = "GCG27.GLBX";
-const CALL: &str = "OGF27 C3700.GLBX";
+const GCG27: &str = "GCG27.XCEC";
+const CALL: &str = "OGF27 C3700.XCEC";
 
 fn on_the_14th(time: &str) -> Timestamp {
     ts(&format!("2026-12-14T{time}Z"))
@@ -172,8 +172,8 @@ fn catalog() -> tempfile::TempDir {
 /// Runs a dataset run of the strategy's features over the catalog, returning each row's decision
 /// time and flow.
 fn rows() -> Vec<(Timestamp, f64)> {
-    let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-    let features = ModelOptionFlowParams::features(&config).unwrap();
+    let config = ModelOptionsConfig::load(CONFIG).unwrap();
+    let features = ModelOptionsParams::features(&config).unwrap().unwrap();
     let options = config.data_requirements().options;
     let mut requirements = dataset::requirements();
     requirements.options.clone_from(&options);
@@ -183,6 +183,7 @@ fn rows() -> Vec<(Timestamp, f64)> {
         &requirements,
         &Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
     let catalog = catalog();
@@ -244,7 +245,7 @@ mod on_october_s_future {
         [data]
         series = [
             { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-            { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 2 },
+            { data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 2 },
         ]
         warmup = "6h"
 
@@ -268,9 +269,9 @@ mod on_october_s_future {
         learner = { kind = "fake" }
     "#;
 
-    const GCV26: &str = "GCV26.GLBX";
-    const SEPTEMBER_CALL: &str = "OGU26 C3400.GLBX";
-    const OCTOBER_PUT: &str = "OGV26 P3300.GLBX";
+    const GCV26: &str = "GCV26.XCEC";
+    const SEPTEMBER_CALL: &str = "OGU26 C3400.XCEC";
+    const OCTOBER_PUT: &str = "OGV26 P3300.XCEC";
 
     fn start() -> Timestamp {
         ts("2026-07-29T00:00:00Z")
@@ -385,8 +386,8 @@ mod on_october_s_future {
     }
 
     fn rows() -> Vec<(Timestamp, f64)> {
-        let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-        let features = ModelOptionFlowParams::features(&config).unwrap();
+        let config = ModelOptionsConfig::load(CONFIG).unwrap();
+        let features = ModelOptionsParams::features(&config).unwrap().unwrap();
         let options = config.data_requirements().options;
         let mut requirements = dataset::requirements();
         requirements.options.clone_from(&options);
@@ -396,6 +397,7 @@ mod on_october_s_future {
             &requirements,
             &Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         );
         let catalog = catalog();

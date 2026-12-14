@@ -134,6 +134,7 @@ use crate::{
     option_series::{Rotation, Rotator},
     rolls::{self, Roller},
     strategy::{
+        Part, StandardConfig,
         orders::{self, Trade},
         requirements::{CustomSeries, TickSeries},
         risk::R,
@@ -146,9 +147,13 @@ use crate::{
 /// Where a handle runs, and so what it does at a decision.
 #[derive(Debug, Clone)]
 pub enum Mode {
-    /// Trades on the models of the store under `models`. The target is the one its dataset runs
-    /// use (`ModelConfig::dataset`).
-    Backtest { models: PathBuf },
+    /// Trades on the models of the store under `models`, suppressing decisions strictly before
+    /// `deciding_from` so a backtest can replay `[deciding_from - warmup, end]` without trading
+    /// inside its warmup buffer. The target is the one its dataset runs use (`ModelConfig::dataset`).
+    Backtest {
+        models: PathBuf,
+        deciding_from: Timestamp,
+    },
     /// As `Backtest`, with a warmup that requests the history up to now (`Warmup::live`) and a
     /// roller that loads each post contract before its roll (`Roller::live`). The node's retrain
     /// actor runs its retrains (`launcher::RetrainActor`). The start refuses to stream more
@@ -157,9 +162,14 @@ pub enum Mode {
         models: PathBuf,
         limits: StreamLimits,
     },
-    /// Opens the target of each decision at the reference stake of the dataset balance. Collects
-    /// the rows it settles in `rows`.
-    Dataset { rows: SettledRows },
+    /// Opens the target of each decision at the reference stake of the dataset balance, suppressing
+    /// decisions strictly before `deciding_from` so a dataset replay can warm up over
+    /// `[deciding_from - warmup, deciding_from)` without opening targets that would be discarded.
+    /// Collects the rows it settles in `rows`.
+    Dataset {
+        rows: SettledRows,
+        deciding_from: Timestamp,
+    },
 }
 
 /// The rows a dataset run settles, shared with its caller. A failure of the run takes their place:
@@ -300,7 +310,9 @@ impl ModelHandle {
         }
         let warmup = match mode {
             Mode::Live { .. } => Warmup::live(requirements),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => Warmup::replayed(requirements),
+            Mode::Backtest { deciding_from, .. } | Mode::Dataset { deciding_from, .. } => {
+                Warmup::backtest(requirements, *deciding_from)
+            }
         };
         let warmup = features.warmed(warmup);
         let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
@@ -320,7 +332,7 @@ impl ModelHandle {
         };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
         let serving = match mode {
-            Mode::Backtest { models } | Mode::Live { models, .. } => {
+            Mode::Backtest { models, .. } | Mode::Live { models, .. } => {
                 let models = blueprint.model_store(models)?;
                 Serving::Deciding(Box::new(Deciding {
                     models: RefCell::new(DecidingModels::new(&models)?),
@@ -334,7 +346,7 @@ impl ModelHandle {
                     instrument_id: target.instrument_id,
                 }))
             }
-            Mode::Dataset { rows } => Serving::Dataset {
+            Mode::Dataset { rows, .. } => Serving::Dataset {
                 targets: Targets::sharing(
                     target.clone(),
                     rule,
@@ -390,17 +402,37 @@ impl ModelHandle {
         }))
     }
 
+    /// Builds the handle for the model of `config`, in `mode`.
+    ///
+    /// Derives the blueprint from `config` (`StandardConfig::blueprint`) and delegates to `new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `config` has no model (`Part::TAKES_MODEL` is false).
+    /// - `StandardConfig::blueprint` fails.
+    /// - `new` fails.
+    pub fn from_config<P: Part>(
+        config: &StandardConfig<P>,
+        mode: &Mode,
+    ) -> anyhow::Result<Rc<Self>> {
+        let blueprint = config.blueprint()?.ok_or_else(|| {
+            anyhow::anyhow!("the config has no model (`Part::TAKES_MODEL` is false)")
+        })?;
+        Self::new(&blueprint, mode)
+    }
+
     /// Starts the handle on `strategy`, from `on_start`.
     ///
     /// It does these steps in order:
     /// - Refuses an inverse traded instrument (`orders::refuse_inverse`).
-    /// - Registers the features.
     /// - Live with option series, asks for their definitions (`Rotator::request`) and goes on once
     ///   they are answered (`on_data_response`).
-    /// - Starts the roller and the rotator, whose first sets the subscriptions and the features
-    ///   take (`Subscriptions::rotate`, `FeatureSet::rotate`), the warmup with the history of the
-    ///   contracts they read (`Warmup::start_reading`), then the subscriptions
-    ///   (`Subscriptions::start`) from where the warmup ends.
+    /// - Registers the features at the warmup's history start, then starts the roller and the
+    ///   rotator, whose first sets the subscriptions and the features take (`Subscriptions::rotate`,
+    ///   `FeatureSet::rotate`), the warmup with the history of the contracts they read
+    ///   (`Warmup::start_reading`), then the subscriptions (`Subscriptions::start`) from where the
+    ///   warmup ends.
     /// - Starts the target's ATR, or in a dataset run the targets.
     /// - Starts the decision cadence.
     ///
@@ -415,10 +447,6 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
         orders::refuse_inverse(strategy, self.traded)?;
-
-        // Registered first, because it sets the contract each feature reads, and the warmup's
-        // responses are read against that contract.
-        self.features.register(strategy);
         if self.rotator.request(strategy)? {
             return Ok(());
         }
@@ -473,6 +501,11 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
         let now = strategy.clock().utc_now();
+
+        // Registered first at the history start so each root's initial contract matches the
+        // earliest warmup slice, and warmup rolls advance it to the front contract at `now`.
+        self.features
+            .register_at(strategy, self.warmup.history_start(now)?);
         self.roller.start(strategy, now)?;
         let rotation = self.rotator.start(strategy, now)?;
         self.limits.refuse_past(&self.streamed(strategy, now))?;
@@ -558,9 +591,11 @@ impl ModelHandle {
     /// Returns the decision to trade at `event`, the decision timer's, for `strategy`, if any
     /// (`decide::decide`).
     ///
-    /// Returns `None` while the warmup is answering, the target's ATR is not initialized, or
-    /// `decide::decide` publishes no row: a stale decision, no event, or cold features. In backtest and live, a working order or open position
-    /// of this strategy on the traded instrument suppresses the entry, not the feature row.
+    /// Returns `None` while the warmup is answering, before a backtest's `deciding_from`, while
+    /// the target's ATR is not initialized, or when `decide::decide` publishes no row: a stale
+    /// decision, no event, or cold features. In backtest and live, a working order or open
+    /// position of this strategy on the traded instrument suppresses the entry, not the feature
+    /// row.
     ///
     /// # Errors
     ///
@@ -577,7 +612,7 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative,
     {
         if self.warmup.is_warming() {
-            log::debug!("No decision: the warmup is not answered yet");
+            log::debug!("No decision: the warmup is not complete yet");
             return Ok(None);
         }
 
@@ -649,7 +684,7 @@ impl ModelHandle {
             }
             let options = self.rotator.reads(strategy, roll.time);
             self.subscriptions.roll(strategy, &roll, &options);
-            self.features.roll(&roll);
+            self.warmup.on_roll(roll);
         }
 
         if let Some(rotation) = self.rotator.on_time_event(strategy, event)? {
@@ -743,7 +778,7 @@ fn bar_source(bar_type: BarType) -> Option<NautilusDataType> {
 ///
 /// Temporary: the live hooks, each marked, stand in until Nautilus holds live data for an actor
 /// while its requests are pending and hands history in time order across data types:
-/// helix-trader#16, helix-trader#46.
+/// barents#16, barents#46.
 #[macro_export]
 macro_rules! model_data_hooks {
     // The hooks expand in the strategy's module, which need not import the types they name, so
@@ -789,7 +824,7 @@ macro_rules! model_data_hooks {
             self.$model.warmup().on_historical_book_deltas(deltas)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_book_depth(
             &mut self,
@@ -798,7 +833,7 @@ macro_rules! model_data_hooks {
             self.$model.warmup().on_book_depth(depth)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_book_deltas(
             &mut self,
@@ -811,25 +846,25 @@ macro_rules! model_data_hooks {
             self.$model.warmup().on_historical_data(self, data)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_data(&mut self, data: &::nautilus_model::data::CustomData) -> ::anyhow::Result<()> {
             self.$model.warmup().on_data(data)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_quote(&mut self, quote: &::nautilus_model::data::QuoteTick) -> ::anyhow::Result<()> {
             self.$model.warmup().on_quote(quote)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_trade(&mut self, trade: &::nautilus_model::data::TradeTick) -> ::anyhow::Result<()> {
             self.$model.warmup().on_trade(trade)
         }
 
-        // Temporary: live data through the warmup, helix-trader#16 and helix-trader#46.
+        // Temporary: live data through the warmup, barents#16 and barents#46.
         // nautilus-import-ok
         fn on_bar(&mut self, bar: &::nautilus_model::data::Bar) -> ::anyhow::Result<()> {
             self.$model.warmup().on_bar(bar)
@@ -890,7 +925,7 @@ impl Deciding {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fmt::Display, path::Path};
 
     use nautilus_common::{
         actor::indicators::ActorIndicator,
@@ -911,6 +946,7 @@ mod tests {
         timer::TimeEventCallback,
     };
     use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_indicators::indicator::Indicator;
     use nautilus_model::{
         data::{
             Bar, BarType, BookOrder, DataType, NautilusDataType, OrderBookDelta, OrderBookDeltas,
@@ -1065,8 +1101,13 @@ mod tests {
             cache.clone(),
             None,
         )));
-        core.register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
-            .unwrap();
+        core.register(
+            TraderId::from("BARENTS-001"),
+            clock.clone(),
+            cache,
+            portfolio,
+        )
+        .unwrap();
         clock
     }
 
@@ -1096,6 +1137,7 @@ mod tests {
             &blueprint_of(features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -1127,6 +1169,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -1180,12 +1223,112 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
         started(&handle, &mut probe);
 
         assert_eq!(level(decide_now(&handle, &mut probe).unwrap()), Some(r(8)));
+    }
+
+    #[rstest]
+    fn a_backtest_suppresses_decisions_before_deciding_from_even_when_warm_with_a_valid_model() {
+        let models = tempfile::tempdir().unwrap();
+        let features = features();
+        model_store(models.path(), &features, &config())
+            .publish(&model_set_of(
+                &features,
+                &config(),
+                "2026-10-22T00:00:00Z",
+                Predicting::One(Side::Long, 8),
+                None,
+            ))
+            .unwrap();
+        let (mut probe, clock) = registered(at("2026-10-22T11:00:00Z"));
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements()),
+            &Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: at("2026-10-22T12:00:00Z"),
+            },
+        )
+        .unwrap();
+        started(&handle, &mut probe);
+        warm(&features, probe.clock().timestamp_ns());
+        assert!(features.initialized());
+
+        // Warm and valid model at 11:00Z, but strictly before `deciding_from` (12:00Z).
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+
+        // At `deciding_from` (12:00Z), fresh quote arrives and the handle decides immediately.
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(at("2026-10-22T12:00:00Z")), true);
+        let fresh = QuoteTick::new(
+            InstrumentId::from(AUD),
+            Price::from("0.69990"),
+            Price::from("0.70010"),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+        );
+        probe.cache_rc().borrow_mut().add_quote(fresh).unwrap();
+        features.handle_quote(&fresh).unwrap();
+
+        assert_eq!(level(decide_now(&handle, &mut probe).unwrap()), Some(r(8)));
+    }
+
+    #[rstest]
+    fn a_dataset_run_suppresses_targets_before_deciding_from_even_when_warm() {
+        let features = features();
+        let (mut probe, clock) = registered(at("2026-10-22T11:00:00Z"));
+        let rows = SettledRows::default();
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements()),
+            &Mode::Dataset {
+                rows,
+                deciding_from: at("2026-10-22T12:00:00Z"),
+            },
+        )
+        .unwrap();
+        started(&handle, &mut probe);
+        warm(&features, probe.clock().timestamp_ns());
+        assert!(features.initialized());
+
+        // Warm at 11:00Z, but strictly before `deciding_from` (12:00Z): opens no target orders.
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+        assert!(
+            probe
+                .cache()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
+
+        // At `deciding_from` (12:00Z), fresh quote arrives and the handle opens the target orders.
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(at("2026-10-22T12:00:00Z")), true);
+        let fresh = QuoteTick::new(
+            InstrumentId::from(AUD),
+            Price::from("0.69990"),
+            Price::from("0.70010"),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+        );
+        probe.cache_rc().borrow_mut().add_quote(fresh).unwrap();
+        features.handle_quote(&fresh).unwrap();
+
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+        assert!(
+            !probe
+                .cache()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
     }
 
     #[rstest]
@@ -1212,6 +1355,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -1241,6 +1385,7 @@ mod tests {
     ) -> Rc<ModelHandle> {
         let mode = Mode::Backtest {
             models: models.to_path_buf(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         };
         sides_handle_in(&mode, probe, models, config, primary)
     }
@@ -1300,8 +1445,6 @@ mod tests {
         );
         assert_eq!(decision.trade(), unit_long().expecting(R::new(0.1)));
     }
-
-    mod entry;
 
     const EURUSD: &str = "EUR/USD.SIM";
 
@@ -1763,6 +1906,7 @@ mod tests {
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         let backtest = Mode::Backtest {
             models: models.path().to_path_buf(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         };
         let handle = sides_handle_in(
             &backtest,
@@ -1802,6 +1946,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -1850,7 +1995,7 @@ mod tests {
     #[rstest]
     fn the_hooks_of_model_data_hooks_hand_the_warmup_a_strategys_ticks() {
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let features = last_mid(InstrumentId::from(AUD))
             .feature(&[Series::trades(gcz26)], GC_2_TRADES, &tables())
             .build()
@@ -1904,7 +2049,7 @@ mod tests {
         ));
         hooked.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
+            ClientId::from("XCEC"),
             gcz26,
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
@@ -1937,7 +2082,7 @@ mod tests {
     fn the_features_read_of_a_warmup_the_quotes_of_the_series_they_read_alone() {
         const GC_2_MIDS: Declared<EmaArgs> = Declared::new("gc_2_mids");
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let mids: IndicatorsConfig =
             toml::from_str(r#"gc_2_mids = { period = 2, price_type = "MID" }"#).unwrap();
         let features = FeatureSet::builder()
@@ -2070,6 +2215,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2092,7 +2238,7 @@ mod tests {
     #[rstest]
     fn the_hooks_of_model_data_hooks_hand_the_features_a_strategys_live_book() {
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let features = crate::model::features::testing::book_counts(gcz26)
             .build()
             .unwrap();
@@ -2115,6 +2261,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2176,12 +2323,16 @@ mod tests {
     }
 
     fn backtest(models: PathBuf) -> Mode {
-        Mode::Backtest { models }
+        Mode::Backtest {
+            models,
+            deciding_from: Timestamp::UNIX_EPOCH,
+        }
     }
 
     fn dataset(_models: PathBuf) -> Mode {
         Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         }
     }
 
@@ -2277,6 +2428,7 @@ mod tests {
             &blueprint_of(&features, &config, requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2337,6 +2489,7 @@ mod tests {
             &blueprint_of(&features, &config, requirements()),
             &Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2462,6 +2615,7 @@ mod tests {
             &blueprint_of(&features, config, requirements()),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -2510,6 +2664,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements()),
             &Mode::Backtest {
                 models: file.clone(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         );
 
@@ -2578,6 +2733,7 @@ mod tests {
             &blueprint_of(&features, config, reading_eur(eur)),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -2755,7 +2911,7 @@ mod tests {
     fn gcz6_trade(time: &str, price: &str) -> TradeTick {
         let ts = UnixNanos::from(at(time));
         TradeTick::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             Price::from(price),
             Quantity::from(1),
             AggressorSide::Buy,
@@ -2786,7 +2942,7 @@ mod tests {
         let (mut probe, _clock) = registered(at("2026-08-10T14:30:00Z"));
         let features = FeatureSet::builder()
             .feature(
-                &[Series::trades(InstrumentId::from("GC.GLBX"))],
+                &[Series::trades(InstrumentId::from("GC.XCEC"))],
                 GC_2_TRADES,
                 &tables(),
             )
@@ -2797,7 +2953,7 @@ mod tests {
             ticks: vec![
                 TickSeries {
                     data: NautilusDataType::TradeTick,
-                    instrument_id: InstrumentId::from("GC.GLBX"),
+                    instrument_id: InstrumentId::from("GC.XCEC"),
                 },
                 aud_quotes(),
             ],
@@ -2817,8 +2973,8 @@ mod tests {
         let cold = features.initialized();
         probe.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
-            InstrumentId::from("GCZ26.GLBX"),
+            ClientId::from("XCEC"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
                 gcz6_trade("2026-08-10T14:29:00Z", "4002.0"),
@@ -2834,15 +2990,15 @@ mod tests {
         assert_sent(
             &sent,
             &[
-                "request trades [GCZ26.GLBX] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
-                "subscribe trades [GCZ26.GLBX] from Some(2026-08-10T14:30:00Z)",
-                "request instrument [GCG27.GLBX]",
+                "request trades [GCZ26.XCEC] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
+                "subscribe trades [GCZ26.XCEC] from Some(2026-08-10T14:30:00Z)",
+                "request instrument [GCG27.XCEC]",
                 "request quotes [AUD/USD.SIM] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
                 "subscribe quotes [AUD/USD.SIM] from Some(2026-08-10T14:30:00Z)",
             ],
         );
         assert!(
-            !sent.iter().any(|line| line.contains("[GC.GLBX]")),
+            !sent.iter().any(|line| line.contains("[GC.XCEC]")),
             "{sent:#?}"
         );
         assert!(!cold);
@@ -2867,7 +3023,7 @@ mod tests {
         .unwrap();
         last_mid(InstrumentId::from(AUD))
             .event_filter(
-                &[Series::trades(InstrumentId::from("GC.GLBX"))],
+                &[Series::trades(InstrumentId::from("GC.XCEC"))],
                 RISE,
                 &tables,
             )
@@ -2878,7 +3034,7 @@ mod tests {
     fn gc_trades() -> TickSeries {
         TickSeries {
             data: NautilusDataType::TradeTick,
-            instrument_id: InstrumentId::from("GC.GLBX"),
+            instrument_id: InstrumentId::from("GC.XCEC"),
         }
     }
 
@@ -2912,8 +3068,8 @@ mod tests {
         let cold = event_at(&features, "2026-08-10T14:15:00Z", "2026-08-10T14:30:00Z");
         probe.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
-            InstrumentId::from("GCZ26.GLBX"),
+            ClientId::from("XCEC"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
                 gcz6_trade("2026-08-10T14:29:00Z", "4002.0"),
@@ -2926,7 +3082,7 @@ mod tests {
         handle.warmup().complete(&probe).unwrap();
 
         assert!(sent.take().iter().any(|line| line
-            == "request trades [GCZ26.GLBX] \
+            == "request trades [GCZ26.XCEC] \
                     Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)"),);
         assert_eq!(cold, Err(NoEvent::Cold));
         assert_eq!(
@@ -2953,6 +3109,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2962,13 +3119,13 @@ mod tests {
             DataActor::on_trade(probe, &gc_trade(contract, time, price)).unwrap();
         };
 
-        trade(&mut probe, "GCZ26.GLBX", "2026-11-25T23:10:00Z", "4000.0");
-        trade(&mut probe, "GCZ26.GLBX", "2026-11-25T23:20:00Z", "4002.0");
+        trade(&mut probe, "GCZ26.XCEC", "2026-11-25T23:10:00Z", "4000.0");
+        trade(&mut probe, "GCZ26.XCEC", "2026-11-25T23:20:00Z", "4002.0");
         let before_the_roll = event_at(&features, "2026-11-25T23:00:00Z", "2026-11-26T00:00:00Z");
         run_to(&handle, &mut probe, &clock, "2026-11-26T00:30:00Z");
         let rolled = event_at(&features, "2026-11-25T23:00:00Z", "2026-11-26T00:30:00Z");
-        trade(&mut probe, "GCG27.GLBX", "2026-11-26T00:40:00Z", "4100.0");
-        trade(&mut probe, "GCG27.GLBX", "2026-11-26T00:50:00Z", "4105.0");
+        trade(&mut probe, "GCG27.XCEC", "2026-11-26T00:40:00Z", "4100.0");
+        trade(&mut probe, "GCG27.XCEC", "2026-11-26T00:50:00Z", "4105.0");
 
         assert_eq!(before_the_roll, Ok(()));
         assert_eq!(rolled, Err(NoEvent::Cold));
@@ -3094,6 +3251,7 @@ mod tests {
         let subscribed = bars_subscribed_at_start(
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
             &[
                 "AUD/USD.SIM-1-HOUR-MID-INTERNAL",
@@ -3329,22 +3487,22 @@ mod tests {
     /// it (GC rolls into GCZ26 on 2026-07-29, `rolls/README.md`).
     #[rstest]
     fn a_live_start_warms_a_custom_feature_on_a_root_on_its_front_contract() {
-        let features = last_imbalance("GC.GLBX");
+        let features = last_imbalance("GC.XCEC");
         let (mut probe, _handle, sent, _models) = started_live_reading(
             &features,
             vec![aud_quotes()],
-            vec![imbalance_series("GC.GLBX")],
+            vec![imbalance_series("GC.XCEC")],
         );
 
         probe.handle_data_response(&catalog_answer(
-            "GCZ26.GLBX",
-            vec![imbalance("GCZ26.GLBX", "2026-08-10T14:10:00Z", 0.75)],
+            "GCZ26.XCEC",
+            vec![imbalance("GCZ26.XCEC", "2026-08-10T14:10:00Z", 0.75)],
         ));
 
         assert_sent(
             &sent,
             &[
-                "request data Imbalance of Some(\"GCZ26.GLBX\") from CATALOG \
+                "request data Imbalance of Some(\"GCZ26.XCEC\") from CATALOG \
                  Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
                 "subscribe quotes [AUD/USD.SIM] from Some(2026-08-10T14:30:00Z)",
             ],
@@ -3352,13 +3510,13 @@ mod tests {
         assert!(
             !sent
                 .iter()
-                .any(|line| line.contains("\"GC.GLBX\"") || line.starts_with("request instrument")),
+                .any(|line| line.contains("\"GC.XCEC\"") || line.starts_with("request instrument")),
             "{sent:#?}"
         );
         assert_eq!(
             (
-                imbalance_subscribers("GCZ26.GLBX"),
-                imbalance_subscribers("GC.GLBX")
+                imbalance_subscribers("GCZ26.XCEC"),
+                imbalance_subscribers("GC.XCEC")
             ),
             (1, 0)
         );
@@ -3371,7 +3529,7 @@ mod tests {
     fn a_feature_on_a_roots_custom_series_reads_each_contract_in_turn() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, clock) = registered(at("2026-11-25T23:00:00Z"));
-        let series = imbalance_series("GC.GLBX");
+        let series = imbalance_series("GC.XCEC");
         let requirements = DataRequirements {
             bar_types: vec![],
             ticks: vec![aud_quotes()],
@@ -3387,6 +3545,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -3399,25 +3558,25 @@ mod tests {
 
         let pre = read(
             &mut probe,
-            imbalance("GCZ26.GLBX", "2026-11-25T23:10:00Z", 0.25),
+            imbalance("GCZ26.XCEC", "2026-11-25T23:10:00Z", 0.25),
         );
         let post_before_the_roll = read(
             &mut probe,
-            imbalance("GCG27.GLBX", "2026-11-25T23:20:00Z", 0.75),
+            imbalance("GCG27.XCEC", "2026-11-25T23:20:00Z", 0.75),
         );
         let subscribed = (
-            imbalance_subscribers("GCZ26.GLBX"),
-            imbalance_subscribers("GCG27.GLBX"),
+            imbalance_subscribers("GCZ26.XCEC"),
+            imbalance_subscribers("GCG27.XCEC"),
         );
         run_to(&handle, &mut probe, &clock, "2026-11-26T00:30:00Z");
         let rolled = features.values();
         let pre_after_the_roll = read(
             &mut probe,
-            imbalance("GCZ26.GLBX", "2026-11-26T00:40:00Z", -0.25),
+            imbalance("GCZ26.XCEC", "2026-11-26T00:40:00Z", -0.25),
         );
         let post = read(
             &mut probe,
-            imbalance("GCG27.GLBX", "2026-11-26T00:50:00Z", 0.9),
+            imbalance("GCG27.XCEC", "2026-11-26T00:50:00Z", 0.9),
         );
 
         assert_eq!(subscribed, (1, 0));
@@ -3428,11 +3587,150 @@ mod tests {
         assert_eq!(post, Some(vec![0.9]));
         assert_eq!(
             (
-                imbalance_subscribers("GCZ26.GLBX"),
-                imbalance_subscribers("GCG27.GLBX")
+                imbalance_subscribers("GCZ26.XCEC"),
+                imbalance_subscribers("GCG27.XCEC")
             ),
             (0, 1)
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct ScaleFreeRoll {
+        anchor: Option<f64>,
+        sum: f64,
+        initialized: bool,
+    }
+
+    #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ScaleFreeRollArgs {}
+
+    impl crate::strategy::IndicatorArgs for ScaleFreeRollArgs {
+        type Indicator = ScaleFreeRoll;
+
+        fn build(self) -> anyhow::Result<ScaleFreeRoll> {
+            Ok(ScaleFreeRoll::default())
+        }
+    }
+
+    impl Display for ScaleFreeRoll {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ScaleFreeRoll")
+        }
+    }
+
+    impl Indicator for ScaleFreeRoll {
+        fn name(&self) -> String {
+            "ScaleFreeRoll".to_string()
+        }
+
+        fn has_inputs(&self) -> bool {
+            self.anchor.is_some()
+        }
+
+        fn initialized(&self) -> bool {
+            self.initialized
+        }
+
+        fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+            let mid = 0.5 * (quote.bid_price.as_f64() + quote.ask_price.as_f64());
+            if let Some(prev) = self.anchor {
+                self.sum += mid - prev;
+                self.initialized = true;
+            }
+            self.anchor = Some(mid);
+            Ok(())
+        }
+
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    impl crate::model::features::Feature for ScaleFreeRoll {
+        fn value(&self) -> f64 {
+            self.sum
+        }
+
+        fn on_roll(&mut self, _root: InstrumentId, _roll: &crate::rolls::Transition) {
+            self.anchor = None;
+        }
+    }
+
+    /// GC rolls from GCQ26 into GCZ26 at 2026-07-29T00:00:00Z. Starting live at 2026-07-30 with
+    /// 48h warmup slices pre- and post-roll contracts and delivers the roll in order, matching
+    /// backtest replay.
+    #[rstest]
+    fn a_live_start_crossing_a_roll_warms_a_scale_free_feature_across_contracts() {
+        const SCALE_FREE: Declared<ScaleFreeRollArgs> = Declared::new("scale_free");
+        let models = tempfile::tempdir().unwrap();
+        let now: Timestamp = "2026-07-30T00:00:00Z".parse().unwrap();
+        let (mut probe, _clock) = registered(now);
+        let gc = TickSeries {
+            data: NautilusDataType::QuoteTick,
+            instrument_id: InstrumentId::from("GC.XCEC"),
+        };
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![aud_quotes(), gc.clone()],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::from_hours(48),
+        };
+        let tables: IndicatorsConfig = toml::from_str("scale_free = {}").unwrap();
+        let features = FeatureSet::builder()
+            .feature(&[Series::Ticks(gc)], SCALE_FREE, &tables)
+            .warmup(SignedDuration::from_hours(48))
+            .build()
+            .unwrap();
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements),
+            &Mode::Live {
+                models: models.path().to_path_buf(),
+                limits: StreamLimits::new(vec![]),
+            },
+        )
+        .unwrap();
+        probe.warmup = Some(handle.warmup());
+        handle.start(&mut probe).unwrap();
+
+        let quote_at = |id: &str, time: &str, mid: f64| {
+            let ts: UnixNanos = time.parse::<Timestamp>().unwrap().into();
+            QuoteTick::new(
+                InstrumentId::from(id),
+                Price::new(mid - 0.1, 2),
+                Price::new(mid + 0.1, 2),
+                Quantity::from(1),
+                Quantity::from(1),
+                ts,
+                ts,
+            )
+        };
+        handle
+            .warmup()
+            .on_historical_quotes(&[
+                quote_at("GCZ26.XCEC", "2026-07-29T01:00:00Z", 2050.0),
+                quote_at("GCZ26.XCEC", "2026-07-29T02:00:00Z", 2055.0),
+            ])
+            .unwrap();
+        handle
+            .warmup()
+            .on_historical_quotes(&[
+                quote_at("GCQ26.XCEC", "2026-07-28T10:00:00Z", 2000.0),
+                quote_at("GCQ26.XCEC", "2026-07-28T11:00:00Z", 2010.0),
+            ])
+            .unwrap();
+        handle.warmup().complete(&probe).unwrap();
+
+        // +10 within GCQ26, cross-contract +40 jump skipped, +5 within GCZ26 = 15.0
+        assert_eq!(features.values(), Some(vec![15.0]));
+
+        // Live quote on GCZ26 (+3) updates the now-active post-roll contract.
+        handle
+            .warmup()
+            .on_quote(&quote_at("GCZ26.XCEC", "2026-07-30T00:05:00Z", 2058.0))
+            .unwrap();
+        assert_eq!(features.values(), Some(vec![18.0]));
     }
 
     fn yields(symbol: &str) -> DataType {
@@ -3452,6 +3750,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -3464,7 +3763,7 @@ mod tests {
     }
 
     /// A live handle of OG's options at their nearest expiry, OGF27's 3700 call and put on GCG27,
-    /// on a live data source holding three contracts at once at Level 1 of GLBX, started at noon
+    /// on a live data source holding three contracts at once at Level 1 of XCEC, started at noon
     /// on 14 December with OG's January and February options in the cache, as IB's client answers.
     /// The commands sent and the reasons of each shutdown asked are recorded.
     struct LiveOptions {
@@ -3514,9 +3813,9 @@ mod tests {
                 vec![],
                 3,
                 &[
-                    og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                    og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                    og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                    og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
                 ],
             )
         }
@@ -3550,7 +3849,7 @@ mod tests {
             );
             let gold = crate::option_series::OptionSeries::new(
                 NautilusDataType::TradeTick,
-                InstrumentId::from("GC.GLBX"),
+                InstrumentId::from("GC.XCEC"),
                 vec![crate::option_series::OptionProduct::new("OG").unwrap()],
                 std::num::NonZeroUsize::MIN,
             )
@@ -3562,7 +3861,7 @@ mod tests {
             requirements.ticks.extend(ticks);
             requirements.bar_types.extend(bar_types);
             let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
-                Venue::new("GLBX"),
+                vec![Venue::new("XCEC")],
                 vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
                 cap,
                 format!("a plan of {cap}"),
@@ -3646,7 +3945,7 @@ mod tests {
         let started = options.subscribed();
         options.run_to("2026-12-14T23:50:00Z");
         options.answer(&[og_option(
-            "OGF27 C3800.GLBX",
+            "OGF27 C3800.XCEC",
             "3800.0",
             "2026-12-28T18:30:00Z",
         )]);
@@ -3656,9 +3955,9 @@ mod tests {
         assert_eq!(
             started,
             [
-                InstrumentId::from("OGF27 C3700.GLBX"),
-                InstrumentId::from("OGF27 P3700.GLBX"),
-                InstrumentId::from("GCG27.GLBX"),
+                InstrumentId::from("OGF27 C3700.XCEC"),
+                InstrumentId::from("OGF27 P3700.XCEC"),
+                InstrumentId::from("GCG27.XCEC"),
             ]
         );
         let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
@@ -3687,12 +3986,12 @@ mod tests {
             2,
             &[
                 og_option_on(
-                    "OGZ26 C3700.GLBX",
+                    "OGZ26 C3700.XCEC",
                     "GCZ26",
                     "3700.0",
                     "2026-11-30T18:30:00Z",
                 ),
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
             ],
         );
         let started = options.subscribed();
@@ -3700,8 +3999,8 @@ mod tests {
         options.run_to("2026-11-26T00:00:01Z");
 
         assert!(
-            started.contains(&InstrumentId::from("GCZ26.GLBX"))
-                && started.contains(&InstrumentId::from("OGZ26 C3700.GLBX")),
+            started.contains(&InstrumentId::from("GCZ26.XCEC"))
+                && started.contains(&InstrumentId::from("OGZ26 C3700.XCEC")),
             "{started:?}"
         );
         let reason = options
@@ -3721,7 +4020,7 @@ mod tests {
         assert!(
             !options
                 .subscribed()
-                .contains(&InstrumentId::from("GCG27.GLBX")),
+                .contains(&InstrumentId::from("GCG27.XCEC")),
             "{:?}",
             options.subscribed()
         );
@@ -3737,12 +4036,12 @@ mod tests {
         let options = LiveOptions::started_with(
             "2026-12-14T12:00:00Z",
             vec![],
-            vec![BarType::from("GCJ27.GLBX-1-MINUTE-LAST-INTERNAL")],
+            vec![BarType::from("GCJ27.XCEC-1-MINUTE-LAST-INTERNAL")],
             3,
             &[
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
             ],
         );
 
@@ -3758,7 +4057,7 @@ mod tests {
         assert!(
             !options
                 .subscribed()
-                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+                .contains(&InstrumentId::from("OGF27 C3700.XCEC")),
             "{:?}",
             options.subscribed()
         );
@@ -3773,13 +4072,13 @@ mod tests {
             "2026-12-14T12:00:00Z",
             vec![],
             vec![BarType::from(
-                "GCJ27.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
+                "GCJ27.XCEC-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
             )],
             3,
             &[
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
             ],
         );
 
@@ -3787,9 +4086,271 @@ mod tests {
         assert!(
             options
                 .subscribed()
-                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+                .contains(&InstrumentId::from("OGF27 C3700.XCEC")),
             "{:?}",
             options.subscribed()
         );
+    }
+
+    #[rstest]
+    #[case::backtest(true)]
+    #[case::dataset(false)]
+    fn from_config_builds_a_handle_for_a_model_config(#[case] backtest: bool) {
+        use nautilus_common::config::{ConfigError, ConfigResult};
+        use serde::Deserialize;
+
+        use crate::{
+            model::reads,
+            strategy::{Part, StandardConfig},
+        };
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Modeled {}
+
+        impl Part for Modeled {
+            const INSTRUMENTS: usize = 1;
+            const TAKES_MODEL: bool = true;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("FROM_CONFIG-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                let features = last_mid(config.trade.instruments[0].instrument_id)
+                    .build()
+                    .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
+                Ok(Some(features))
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                reads(config)
+            }
+        }
+
+        let toml = r#"
+            [data]
+            series = [{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }]
+            warmup = "1h"
+
+            [trade]
+            instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+            risk = "0.5%"
+
+            [model]
+            dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+            decision = { every = "1h" }
+            target = { limit = "30m", atr = { period = 1 } }
+            retrain = "24h"
+
+            [model.primary]
+            window = "48h"
+            label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
+            min_horizons = 30
+            learner = { kind = "baseline" }
+        "#;
+        let config = StandardConfig::<Modeled>::load(toml).unwrap();
+        let models = tempfile::tempdir().unwrap();
+        let mode = if backtest {
+            Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
+            }
+        } else {
+            Mode::Dataset {
+                rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
+            }
+        };
+
+        let handle = ModelHandle::from_config(&config, &mode).unwrap();
+
+        assert_eq!(handle.strategy_id, StrategyId::from("FROM_CONFIG-001"));
+        assert_eq!(handle.traded, InstrumentId::from("XAUUSD.ICMARKETS"));
+    }
+
+    #[rstest]
+    fn from_config_refuses_a_config_with_no_model() {
+        use nautilus_common::config::ConfigResult;
+        use serde::Deserialize;
+
+        use crate::strategy::{Part, StandardConfig};
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Plain {}
+
+        impl Part for Plain {
+            const INSTRUMENTS: usize = 1;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("PLAIN_HANDLE-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                Ok(config.data.series.clone())
+            }
+        }
+
+        let toml = r#"
+            [data]
+            series = [{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }]
+            warmup = "1h"
+
+            [trade]
+            instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+            risk = "0.5%"
+        "#;
+        let config = StandardConfig::<Plain>::load(toml).unwrap();
+        let mode = Mode::Dataset {
+            rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
+        };
+
+        let err = ModelHandle::from_config(&config, &mode).unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
+    }
+
+    mod entry {
+        use nautilus_model::{
+            enums::{OmsType, OrderType},
+            events::{OrderEventAny, OrderFilled},
+            identifiers::{AccountId, ClientOrderId, PositionId, VenueOrderId},
+            orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+            position::Position,
+        };
+
+        use super::*;
+
+        fn market(strategy: &str, instrument: &str, closing: bool) -> OrderAny {
+            OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(InstrumentId::from(instrument))
+                .strategy_id(StrategyId::from(strategy))
+                .client_order_id(ClientOrderId::from(if closing { "CLOSE" } else { "ENTRY" }))
+                .side(if closing {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                })
+                .reduce_only(closing)
+                .quantity(Quantity::from(10))
+                .build()
+        }
+
+        fn fill(order: &OrderAny, instrument: &InstrumentAny, position: PositionId) -> OrderFilled {
+            let OrderEventAny::Filled(fill) = TestOrderEventStubs::filled(
+                order,
+                instrument,
+                Some(TradeId::from(order.client_order_id().as_str())),
+                Some(position),
+                Some(Price::from("0.70000")),
+                None,
+                None,
+                None,
+                Some(UnixNanos::from(1)),
+                Some(AccountId::from("SIM-001")),
+            ) else {
+                unreachable!()
+            };
+            fill
+        }
+
+        #[rstest]
+        #[case::own(STRATEGY, AUD, true)]
+        #[case::another_strategy("OTHER-002", AUD, false)]
+        #[case::another_instrument(STRATEGY, EURUSD, false)]
+        fn only_an_open_position_of_the_strategy_on_its_traded_instrument_blocks_entry(
+            #[case] owner: &str,
+            #[case] symbol: &str,
+            #[case] blocks: bool,
+        ) {
+            let models = tempfile::tempdir().unwrap();
+            let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
+            let handle = sides_handle(
+                &probe,
+                models.path(),
+                &config(),
+                Predicting::One(Side::Long, 6),
+            );
+            started(&handle, &mut probe);
+            holding_eurusd(&probe, None);
+            let instrument = probe
+                .cache()
+                .instrument(&InstrumentId::from(symbol))
+                .unwrap();
+            let position_id = PositionId::from("P-1");
+            let position = Position::new(
+                &instrument,
+                fill(&market(owner, symbol, false), &instrument, position_id),
+            );
+            let cache = probe.cache_rc();
+            cache
+                .borrow_mut()
+                .add_position(&position, OmsType::Hedging)
+                .unwrap();
+            assert_eq!(decide_now(&handle, &mut probe).unwrap().is_none(), blocks);
+            let close = fill(&market(owner, symbol, true), &instrument, position_id);
+            cache
+                .borrow_mut()
+                .update_position_from_fill(position_id, &close)
+                .unwrap();
+            assert!(decide_now(&handle, &mut probe).unwrap().is_some());
+        }
+
+        #[rstest]
+        #[case::entry(STRATEGY, AUD, false, true)]
+        #[case::close(STRATEGY, AUD, true, true)]
+        #[case::another_strategy("OTHER-002", AUD, false, false)]
+        #[case::another_instrument(STRATEGY, EURUSD, false, false)]
+        fn only_a_working_order_of_the_strategy_on_its_traded_instrument_blocks_entry(
+            #[case] owner: &str,
+            #[case] instrument: &str,
+            #[case] closing: bool,
+            #[case] blocks: bool,
+        ) {
+            let models = tempfile::tempdir().unwrap();
+            let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
+            let handle = sides_handle(
+                &probe,
+                models.path(),
+                &config(),
+                Predicting::One(Side::Long, 6),
+            );
+            started(&handle, &mut probe);
+            let order = market(owner, instrument, closing);
+            let cache = probe.cache_rc();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            assert_eq!(
+                decide_now(&handle, &mut probe).unwrap().is_none(),
+                blocks,
+                "initialized"
+            );
+            let account = AccountId::from("SIM-001");
+            let venue_id = VenueOrderId::from("V-1");
+
+            for event in [
+                TestOrderEventStubs::submitted(&order, account),
+                TestOrderEventStubs::accepted(&order, account, venue_id),
+            ] {
+                cache.borrow_mut().update_order(&event).unwrap();
+                assert_eq!(
+                    decide_now(&handle, &mut probe).unwrap().is_none(),
+                    blocks,
+                    "{event:?}"
+                );
+            }
+            let canceled = TestOrderEventStubs::canceled(&order, account, Some(venue_id));
+            cache.borrow_mut().update_order(&canceled).unwrap();
+            assert!(decide_now(&handle, &mut probe).unwrap().is_some());
+        }
     }
 }

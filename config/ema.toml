@@ -3,8 +3,9 @@
 # Every field is described in `src/strategy/README.md`.
 #
 # The crossover has no fields of its own. Its exits are set in its code: a
-# stop loss 50 bps and a take profit 100 bps from the decision bar's
-# close, a trade held 4 hours at most.
+# stop loss 50 bps and a take profit 100 bps from the decision bar's close,
+# a trade held 4 hours at most. Crosses are skipped while a position or
+# order is open on the traded instrument.
 
 # Nautilus' StrategyConfig; defaults to EMA_CROSS-001 when left out, and
 # Nautilus tags the strategy's orders with the id's tag, 001.
@@ -12,13 +13,17 @@
 # strategy_id = "EMA_CROSS-001"
 
 [data]
-# The series read (stored in the catalog): hourly bars of the mid, built
-# by Nautilus from the quotes, of the traded instrument.
+# The series read: hourly LAST bars built by Nautilus from IB's 1-minute
+# external TRADES bars (stored in the catalog). LAST bars carry no quoted
+# spread in backtests.
 series = [
-  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+  { data = "bars", instrument_id = "GLD.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
 ]
-# How far back a live node's warmup request goes at start.
-warmup = "72h"
+# How far back a live node's warmup request goes at start, in calendar time:
+# 14 days cover 10 weekdays (~160 full-session or ~65 regular-hours hourly
+# bars on NYSE Arca), enough to initialize the 30-bar slow EMA across a
+# holiday weekend.
+warmup = "336h"
 
 # The crossover's two averages of the traded instrument's bar closes, each
 # a Nautilus ExponentialMovingAverage by its constructor's arguments:
@@ -34,7 +39,7 @@ period = 30
 [trade]
 # The one instrument traded, read on its bars above, by its id alone: no
 # instrument has a size of its own, every trade is sized from the risk.
-instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+instruments = [{ instrument_id = "GLD.ARCX" }]
 # The fraction of equity each trade risks: its quantity is that much of the
 # equity of the instrument's venue, in the instrument's P&L currency, over
 # what its stop's distance, its one R, is worth on one unit, rounded down

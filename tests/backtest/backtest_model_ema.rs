@@ -19,17 +19,19 @@ use std::{
     time::Duration,
 };
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
-        ModelPart, ModelStrategy,
         config::Level,
         handle::Mode,
         launcher::{Launcher, RetrainActor, Retrained},
         learner::TrainingSet,
         store::{ModelRole, ModelStore, StoredModel},
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig, ModelEmaParams},
+    strategy::{
+        Part, Runnable,
+        model_ema::{ModelEma, ModelEmaConfig, ModelEmaParams},
+    },
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
@@ -112,7 +114,7 @@ fn t() -> Timestamp {
 }
 
 fn train(config: &Path, catalog: &Path, models: &Path, at: Timestamp) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    Command::new(env!("CARGO_BIN_EXE_barents"))
         .arg("train")
         .arg("model_ema")
         .arg("--config")
@@ -149,7 +151,10 @@ fn train_failed(config: &Path, catalog: &Path, models: &Path, at: Timestamp) -> 
 }
 
 fn model_store(config: &str, models: &Path) -> ModelStore {
-    ModelEma::blueprint(&ModelEmaConfig::load(config).unwrap())
+    ModelEmaConfig::load(config)
+        .unwrap()
+        .blueprint()
+        .unwrap()
         .unwrap()
         .model_store(models)
         .unwrap()
@@ -175,8 +180,8 @@ fn publish(models: &Path, at: Timestamp) {
 
 fn publish_with(models: &Path, at: Timestamp, change: impl FnOnce(&mut StoredModel)) {
     let config = ModelEmaConfig::load(CONFIG).unwrap();
-    let blueprint = ModelEma::blueprint(&config).unwrap();
-    let features = ModelEmaParams::features(&config).unwrap();
+    let blueprint = config.blueprint().unwrap().unwrap();
+    let features = ModelEmaParams::features(&config).unwrap().unwrap();
     let names = features
         .level(Level::Primary)
         .side_names(&config.model().target.payoff_names());
@@ -510,7 +515,14 @@ fn traded_from(catalog: &TempDir, models: PathBuf, start: Timestamp) -> (usize, 
         balance: Money::from("100000 USD"),
         ..ic::backtest(catalog)
     };
-    let strategy = ModelEma::new(config, Mode::Backtest { models }).unwrap();
+    let strategy = ModelEma::new(
+        config,
+        Mode::Backtest {
+            models,
+            deciding_from: start,
+        },
+    )
+    .unwrap();
     let outcome = backtest.run(strategy).unwrap();
     (outcome.result.total_orders, outcome.result.total_positions)
 }
@@ -539,7 +551,7 @@ fn a_live_retrain_through_the_train_subcommand_failing_fails_with_its_reason() {
     let (config_path, models) = (dir.path().join("model_ema.toml"), dir.path().join("models"));
     std::fs::write(&config_path, of_min_horizons(37)).unwrap();
     let launcher = Launcher::process(
-        env!("CARGO_BIN_EXE_helix-trader").into(),
+        env!("CARGO_BIN_EXE_barents").into(),
         live_train_args(&config_path, catalog.path(), &models),
     );
 
@@ -557,7 +569,7 @@ fn added(mut actor: RetrainActor, now: Timestamp) -> Ustr {
     clock.borrow_mut().advance_time(UnixNanos::from(now), true);
     Component::register(
         &mut actor,
-        TraderId::from("HELIX-001"),
+        TraderId::from("BARENTS-001"),
         clock,
         Rc::new(RefCell::new(Cache::default())),
     )
@@ -587,7 +599,7 @@ fn a_live_node_started_after_a_retrain_time_trains_it_at_start_as_train_at_it_do
         config.data_requirements(),
         model_store(CONFIG, &live),
         Launcher::process(
-            env!("CARGO_BIN_EXE_helix-trader").into(),
+            env!("CARGO_BIN_EXE_barents").into(),
             live_train_args(&config_path, catalog.path(), &live),
         ),
     )
@@ -622,7 +634,7 @@ fn backtest_at(
     (start, end): (Timestamp, Timestamp),
     costs: &[&str],
 ) -> (String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .arg("backtest")
         .arg("model_ema")
         .arg("--config")
@@ -762,7 +774,7 @@ fn refused(
     models: &Path,
     args: &[String],
 ) -> (String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+    let output = Command::new(env!("CARGO_BIN_EXE_barents"))
         .env_clear()
         .current_dir(config.parent().unwrap())
         .args([subcommand, "model_ema", "--config"])

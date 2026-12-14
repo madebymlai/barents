@@ -76,7 +76,7 @@
 //! (backtest) or `live_data_engine_config` (live). Both turn `time_bars_build_with_no_updates` off
 //! and build time bars `bar_build_delay` after their close.
 //!
-//! Bars on a futures root (`GC.GLBX`) are Nautilus' continuous bars. They are built from the trades
+//! Bars on a futures root (`GC.XCEC`) are Nautilus' continuous bars. They are built from the trades
 //! of the contract standing for the root and adjusted across its rolls (see
 //! `rolls::ContinuousBars`). The warmup requests them as `request_bars` of the bar type itself,
 //! with the root's `continuous_future_*` params. Nautilus builds such a request's bars into the
@@ -86,11 +86,12 @@
 //! The warmup requests the tick series of the data requirements over the same window in the same
 //! group, whatever reads them. This includes the quotes of the pairs the equity converts through
 //! (`venues::rate_series`), which Nautilus caches so that a trade sized at the start has their
-//! rate. Each series is requested catalog first with `update_catalog`, and a root's series on the
-//! contract standing for it at the start (`rolls::front`). The requests are `request_quotes`,
-//! `request_trades`, `request_book_depth` and `request_book_deltas` (with the book type of the
-//! venue's book, `venues::book_format`). A series some bars are built from is requested once,
-//! building them.
+//! rate. Each series is requested catalog first with `update_catalog`, and a futures root's series
+//! is sliced contract by contract over `[now - warmup, now]` (`TransitionTable::slices`) with
+//! historical transitions emitted in merged `ts_init` order at `roll.time - 1ns` (`RollIndicator`).
+//! The requests are `request_quotes`, `request_trades`, `request_book_depth` and
+//! `request_book_deltas` (with the book type of the venue's book, `venues::book_format`). A series
+//! some bars are built from is requested once, building them.
 //!
 //! A series is requested only if its venue's history serves it (`venues::serves`), the rule
 //! fill-catalog fills by. For a series the venue does not serve, such as an OKX instrument's
@@ -114,12 +115,12 @@
 //!   goes straight through.
 //!
 //! Temporary, as the hold is, until Nautilus holds an actor's live data while its request is
-//! pending: helix-trader#16, nautilus_trader#5675.
+//! pending: barents#16, `nautilus_trader#5675`.
 //!
 //! Each series' history comes in the windows of its own request. The venues answer them in their
 //! own order, not in time order across series. The warmup therefore merges its history across
 //! series (`merge`, which says the rule): Temporary until Nautilus hands a warmup's history in time
-//! order across data types, helix-trader#46. The merge works as follows:
+//! order across data types: barents#46, `nautilus_trader#5779`. The merge works as follows:
 //! - It queues the history of each series a fed indicator reads. The other series go on as they
 //!   come.
 //! - It hands the history to the hold in `ts_init` order, as a replay does.
@@ -129,18 +130,18 @@
 //!   merge trusts no such history.
 //! - It keeps a request's bars past its completion while other series are pending.
 //!
-//! The merge is separate from the hold, which goes with helix-trader#16 while the merge stays until
+//! The merge is separate from the hold, which goes with barents#16 while the merge stays until
 //! its own issue closes. A replay merges nothing, as Nautilus replays in time order already.
 //!
-//! The warmup requests each custom series of the requirements (`DataRequirements::custom`) in the
-//! same group over the same window. It uses `request_data` of the data type as read at the start
-//! (`CustomSeries::at`), once per data type, by one rule (`custom_request`):
+//! The warmup requests each custom series of the requirements (`DataRequirements::custom_slices`)
+//! in the same group, splitting a futures root's custom series across its contract slices over
+//! `[now - warmup, now]` by one rule (`custom_request`):
 //! - If the type's row has a history source that serves it: asks the data client of the row's live
 //!   data source (`venues::custom_data_client`) with `update_catalog`, as with every series served.
 //! - If the type has no row, or a row with no history source: asks `CATALOG`, which no node
 //!   registers, with no params. Nautilus answers from the catalog alone
 //!   (`dispatch_date_range_request`, `crates/data/src/engine/streaming.rs`). The series belongs to
-//!   the catalog and is written into it from outside helix (`venues::serves_custom`), and a client
+//!   the catalog and is written into it from outside barents (`venues::serves_custom`), and a client
 //!   would fail the request.
 //!
 //! A live warmup leaves its custom data in Nautilus' cache, as a replay does. The data engine puts
@@ -156,13 +157,19 @@
 //! bars. A model strategy's `ModelHandle` builds and owns it, and `model_data_hooks!` writes the
 //! hooks. In a backtest or a dataset run nothing is called.
 
-use std::{any::Any, cell::Cell, fmt::Debug, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    fmt::Debug,
+    rc::Rc,
+};
 
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorNative, indicators::SharedActorIndicator},
     cache::CacheConfig,
+    clock::Clock,
     messages::data::DataResponseEnvelope,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -179,11 +186,13 @@ use nautilus_model::{
 use serde_json::{Value, json};
 
 use crate::{
-    rolls::{ContinuousBars, front},
+    rolls::{ContinuousBars, Transition, TransitionTable},
     strategy::requirements::{
-        CatalogSeries, CustomSeries, DataRequirements, TickSeries, bar_sources,
+        CatalogSeries, CustomSeries, CustomSlice, DataRequirements, SeriesSlice, TickSeries,
+        bar_sources,
     },
-    time_range, venues,
+    time_range::{self, Windows},
+    venues,
 };
 
 mod hold;
@@ -197,7 +206,7 @@ use tick::{Series, Tick};
 /// The window a warmup is asked in (see `time_range`).
 ///
 /// It is under a day by more than a bar. IB's client asks a window as one request between its
-/// bounds, from a bar before its start, and keeps the bars within it (nautilus_trader#5621). ibapi
+/// bounds, from a bar before its start, and keeps the bars within it (`nautilus_trader#5621`). ibapi
 /// sends a span of up to a day in seconds, and a longer one in whole days plus one, counted in
 /// sessions. So 23 hours of 1-minute bars go as `82860 S` at most, while a day's window goes as
 /// `3 D`: three sessions fetched to keep one day's bars.
@@ -206,7 +215,7 @@ const WINDOW: SignedDuration = SignedDuration::from_hours(23);
 /// The data client a warmup names when it requests a custom series that no source's history serves
 /// (`venues::serves_custom`).
 ///
-/// The series is written into the catalog from outside helix. Nautilus' data engine answers a
+/// The series is written into the catalog from outside barents. Nautilus' data engine answers a
 /// request naming no registered client from its catalogs alone. It plans no client leg for what
 /// they lack (`dispatch_date_range_request` in `data/src/engine/streaming.rs`:
 /// `if !has_client { missing_intervals.clear(); }`). A live node registers its catalog
@@ -217,7 +226,7 @@ const CATALOG: &str = "CATALOG";
 ///
 /// Nautilus routes them to no indicator (`ActorIndicator` reads quotes, trades and bars alone).
 /// Temporary until Nautilus routes book depth and deltas to registered indicators:
-/// helix-trader#47.
+/// barents#47.
 pub trait BookIndicator {
     /// Reads `depth`, a snapshot, oldest first.
     fn handle_depth(&self, depth: &OrderBookDepth);
@@ -233,6 +242,12 @@ pub trait BookIndicator {
 pub trait CustomIndicator {
     /// Reads `data`, a point, oldest first or live.
     fn handle_custom(&self, data: &CustomData);
+}
+
+/// What a warmup hands futures root rolls to, as its history crosses them and on live roll alerts.
+pub trait RollIndicator {
+    /// Moves any feature reading `roll`'s root from `roll.pre` to `roll.post`.
+    fn handle_roll(&self, roll: &Transition);
 }
 
 /// A strategy's warmup for a live node (`live`) or a replay (`replayed`).
@@ -258,18 +273,19 @@ pub struct Warmup {
     /// Hands the history of a live start's series to the hold, in time order across the series.
     ///
     /// Temporary until Nautilus hands a warmup's history in time order across data types:
-    /// helix-trader#46.
+    /// barents#46.
     merge: Merge,
     hold: Hold,
     end: Cell<UnixNanos>,
     group: Cell<UUID4>,
     warming: Cell<bool>,
+    clock: RefCell<Option<Rc<RefCell<dyn Clock>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
     Request,
-    Replay,
+    Replay { until: Option<UnixNanos> },
 }
 
 impl Warmup {
@@ -281,12 +297,28 @@ impl Warmup {
         Self::of(requirements, Start::Request)
     }
 
-    /// Returns the warmup for a strategy with `requirements` in a backtest or a dataset run.
+    /// Returns the warmup for a strategy with `requirements` in a backtest trading from
+    /// `deciding_from`.
     ///
-    /// It requests nothing.
+    /// It requests nothing. Once started, [`Self::is_warming`] stays true while the actor's clock
+    /// is before `deciding_from`, so indicators warm on `[deciding_from - warmup, deciding_from)`
+    /// without trading.
+    #[must_use]
+    pub fn backtest(requirements: &DataRequirements, deciding_from: Timestamp) -> Self {
+        Self::of(
+            requirements,
+            Start::Replay {
+                until: Some(UnixNanos::from(deciding_from)),
+            },
+        )
+    }
+
+    /// Returns the warmup for a strategy with `requirements` in a dataset run or un-gated replay.
+    ///
+    /// It requests nothing and [`Self::is_warming`] is always false.
     #[must_use]
     pub fn replayed(requirements: &DataRequirements) -> Self {
-        Self::of(requirements, Start::Replay)
+        Self::of(requirements, Start::Replay { until: None })
     }
 
     fn of(requirements: &DataRequirements, start: Start) -> Self {
@@ -302,11 +334,12 @@ impl Warmup {
             fed_custom: Vec::new(),
             merge: Merge::new(merge::HELD),
 
-            // Temporary: the hold of live data, helix-trader#16
+            // Temporary: the hold of live data, barents#16
             hold: Hold::default(),
             end: Cell::new(UnixNanos::default()),
             group: Cell::new(UUID4::new()),
             warming: Cell::new(false),
+            clock: RefCell::new(None),
         }
     }
 
@@ -320,7 +353,7 @@ impl Warmup {
     pub fn feeding(mut self, bar_types: &[BarType], indicator: SharedActorIndicator) -> Self {
         self.fed_bars.extend(bar_types);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_bars(indicator);
         self
     }
@@ -347,7 +380,7 @@ impl Warmup {
     pub fn feeding_books(mut self, ticks: &[TickSeries], books: Rc<dyn BookIndicator>) -> Self {
         self.fed_ticks.extend_from_slice(ticks);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_books(books);
         self
     }
@@ -356,8 +389,8 @@ impl Warmup {
     ///
     /// The indicator reads the custom data of `series`. This is the data from its responses and the
     /// live and replayed points from `on_data`. The hold holds and deduplicates them as `feeding`
-    /// does. The merge orders `series` by their data types as read at the start
-    /// (`CustomSeries::at`).
+    /// does. The merge orders `series` across their contract slices over `[now - warmup, now]`
+    /// (`CustomSeries::slices`).
     #[must_use]
     pub fn feeding_custom(
         mut self,
@@ -366,7 +399,7 @@ impl Warmup {
     ) -> Self {
         self.fed_custom.extend_from_slice(series);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding_custom(custom);
         self
     }
@@ -380,9 +413,34 @@ impl Warmup {
     pub fn feeding_ticks(mut self, ticks: &[TickSeries], indicator: SharedActorIndicator) -> Self {
         self.fed_ticks.extend_from_slice(ticks);
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.feeding(indicator);
         self
+    }
+
+    /// Returns the warmup that also hands futures root rolls to `rolls`.
+    ///
+    /// Live, the merge delivers each historical roll in `(now - warmup, now]` in `ts_init` order
+    /// at `roll.time - 1ns` between pre- and post-roll contract slices, and the hold queues any
+    /// live roll arriving while warmup is still pending.
+    #[must_use]
+    pub fn feeding_rolls(mut self, rolls: Rc<dyn RollIndicator>) -> Self {
+        self.hold.feeding_rolls(rolls);
+        self
+    }
+
+    /// Returns the timestamp where this warmup's history begins for a start at `now`.
+    ///
+    /// Live, that is `now - warmup`; on a replay, `now` itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if subtracting the warmup duration from `now` overflows.
+    pub fn history_start(&self, now: Timestamp) -> anyhow::Result<Timestamp> {
+        match self.start {
+            Start::Request => Ok(now.checked_sub(self.length)?),
+            Start::Replay { .. } => Ok(now),
+        }
     }
 
     /// Starts the warmup of `actor`, from its `on_start`.
@@ -420,55 +478,62 @@ impl Warmup {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        if self.start == Start::Request {
-            self.end.set(UnixNanos::from(now));
-            self.group.set(UUID4::new());
-            self.warming.set(true);
+        match self.start {
+            Start::Request => {
+                self.end.set(UnixNanos::from(now));
+                self.group.set(UUID4::new());
+                self.warming.set(true);
 
-            // Temporary: the hold of live data, helix-trader#16
-            self.hold.hold();
+                // Temporary: the hold of live data, barents#16
+                self.hold.hold();
 
-            let mut ticks = self.ticks.clone();
-            for tick in read {
-                if !ticks.contains(tick) {
-                    ticks.push(tick.clone());
+                let mut ticks = self.ticks.clone();
+                for tick in read {
+                    if !ticks.contains(tick) {
+                        ticks.push(tick.clone());
+                    }
+                }
+                let requirements = DataRequirements {
+                    bar_types: self.built(),
+                    ticks,
+                    custom: self.custom.clone(),
+                    options: vec![],
+                    warmup: self.length,
+                };
+                let requested = start(
+                    actor,
+                    now,
+                    &requirements,
+                    &ContinuousBars::default(),
+                    self.group.get(),
+                )?;
+
+                // Temporary: the merge of the history across series, until Nautilus hands it in
+                // time order, barents#46. The merge ranks ties by the strategy's own series,
+                // as a replay reads them (`Backtest::series`), not by the harness's bars.
+                let own = DataRequirements {
+                    bar_types: self.bar_types.clone(),
+                    ..requirements.clone()
+                };
+                let fed = DataRequirements {
+                    bar_types: self.fed_bars.clone(),
+                    ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
+                    custom: self.fed_custom.clone(),
+                    options: vec![],
+                    warmup: self.length,
+                };
+                let history_start = now.checked_sub(self.length)?;
+                self.merge.start(&requested, &own, &fed, history_start, now);
+
+                if requested.is_empty() {
+                    self.warming.set(false);
+                    self.end()?;
                 }
             }
-            let requirements = DataRequirements {
-                bar_types: self.built(),
-                ticks,
-                custom: self.custom.clone(),
-                options: vec![],
-                warmup: self.length,
-            };
-            let requested = start(
-                actor,
-                now,
-                &requirements,
-                &ContinuousBars::default(),
-                self.group.get(),
-            )?;
-
-            // Temporary: the merge of the history across series, until Nautilus hands it in time
-            // order, helix-trader#46. The merge ranks ties by the strategy's own series, as a
-            // replay reads them (`Backtest::series`), not by the harness's bars.
-            let own = DataRequirements {
-                bar_types: self.bar_types.clone(),
-                ..requirements.clone()
-            };
-            let fed = DataRequirements {
-                bar_types: self.fed_bars.clone(),
-                ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
-                custom: self.fed_custom.clone(),
-                options: vec![],
-                warmup: self.length,
-            };
-            self.merge.start(&requested, &own, &fed, now);
-
-            if requested.is_empty() {
-                self.warming.set(false);
-                self.end()?;
+            Start::Replay { until: Some(_) } => {
+                self.clock.replace(Some(actor.clock_rc()));
             }
+            Start::Replay { until: None } => {}
         }
         Ok(())
     }
@@ -501,7 +566,7 @@ impl Warmup {
             self.warming.set(false);
         }
 
-        // Temporary: the merge reads the bars the request built and its end, helix-trader#46
+        // Temporary: the merge reads the bars the request built and its end, barents#46
         self.merge
             .response(actor, response, self.end.get(), &self.hold)?;
         let cut = if ends { self.end()? } else { false };
@@ -517,10 +582,10 @@ impl Warmup {
     /// Hands on the history held, then the live ticks. Returns whether the merge was cut, which
     /// means the warmup ended incomplete.
     fn end(&self) -> anyhow::Result<bool> {
-        // Temporary: the merge's end, helix-trader#46
+        // Temporary: the merge's end, barents#46
         let cut = self.merge.end(&self.hold)?;
 
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.release()?;
         Ok(cut)
     }
@@ -537,7 +602,7 @@ impl Warmup {
     /// - The merge goes past its bound, naming the series.
     /// - The series is out of time order, naming the series.
     fn history(&self, ticks: impl IntoIterator<Item = Tick>) -> anyhow::Result<()> {
-        // Temporary: the merge of the history across series, helix-trader#46
+        // Temporary: the merge of the history across series, barents#46
         self.merge.history(ticks, &self.hold)
     }
 
@@ -565,13 +630,23 @@ impl Warmup {
             .expect_err("a failed group is an error")
     }
 
-    /// Returns whether a live start's requests are not all answered yet.
+    /// Returns whether the warmup is still in progress.
     ///
-    /// Until then the indicators hold a partial state to decide on.
+    /// Live, this is true until the start's historical requests finish. In a backtest
+    /// (`Warmup::backtest`), this is true after `start` while the actor's clock is before
+    /// `deciding_from`. Until then the indicators hold a partial state to decide on.
     #[must_use]
     pub fn is_warming(&self) -> bool {
-        // Temporary: the merge cut ends the warmup incomplete, helix-trader#46
-        self.warming.get() && !self.merge.is_cut()
+        match self.start {
+            // Temporary: the merge cut ends the warmup incomplete, barents#46
+            Start::Request => self.warming.get() && !self.merge.is_cut(),
+            Start::Replay { until: Some(until) } => self
+                .clock
+                .borrow()
+                .as_ref()
+                .is_some_and(|clock| clock.borrow().timestamp_ns() < until),
+            Start::Replay { until: None } => false,
+        }
     }
 
     /// Hands the book depth of `response` to the book indicators it feeds, from the actor's
@@ -609,14 +684,22 @@ impl Warmup {
     /// It treats the snapshot as `on_quote` treats a quote, for the book indicators (see `hold`). A
     /// book indicator reads depth without failing.
     pub fn on_book_depth(&self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Depth(Box::new(depth.clone())))
     }
 
     /// Takes `deltas`, a live batch, from the actor's `on_book_deltas`, as `on_book_depth` does it.
     pub fn on_book_deltas(&self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Deltas(deltas.clone()))
+    }
+
+    /// Takes `roll`, a futures transition from `Roller::on_time_event`.
+    ///
+    /// While a live warmup is pending, the roll is held in arrival order until history finishes.
+    /// After warmup, and on a replay, it passes straight through to fed roll indicators.
+    pub fn on_roll(&self, roll: Transition) {
+        let _ = self.hold.live(Tick::Roll(roll));
     }
 
     /// Adds the custom data of `response` to `actor`'s cache, then hands each point to the custom
@@ -660,7 +743,7 @@ impl Warmup {
     /// It treats the point as `on_quote` treats a quote, for the custom indicators (see `hold`). A
     /// custom indicator reads custom data without failing.
     pub fn on_data(&self, data: &CustomData) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Custom(data.clone()))
     }
 
@@ -693,7 +776,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_bar(&self, bar: &Bar) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Bar(*bar))
     }
 
@@ -706,7 +789,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Quote(*quote))
     }
 
@@ -716,7 +799,7 @@ impl Warmup {
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, helix-trader#16
+        // Temporary: the hold of live data, barents#16
         self.hold.live(Tick::Trade(*trade))
     }
 
@@ -788,12 +871,11 @@ where
     A: DataActor + DataActorNative + Debug + 'static,
 {
     let start = now.checked_sub(requirements.warmup)?;
-    let windows = time_range::params(start, now, WINDOW);
     let (continuous_bars, others): (Vec<BarType>, Vec<BarType>) = requirements
         .bar_types
         .iter()
         .partition(|bar_type| continuous.params(bar_type.instrument_id()).is_some());
-    let sources = requests(&others, &requirements.ticks, now);
+    let sources = requests(&others, &requirements.ticks, start, now);
     let mut requested = Vec::new();
 
     // Definitions first: the data engine takes an actor's commands in order and caches each
@@ -821,7 +903,13 @@ where
         requested.push(Requested::of(id));
     }
 
-    for (source, built) in sources {
+    for (slice, built) in sources {
+        let SeriesSlice {
+            series: source,
+            from,
+            to,
+        } = slice;
+
         if let Err(e) = venues::serves(&source) {
             let bars: Vec<String> = built.iter().map(ToString::to_string).collect();
             let bars = if bars.is_empty() {
@@ -832,6 +920,7 @@ where
             log::warn!("No warmup of {source}: {e:#}; it is subscribed from now{bars}");
             continue;
         }
+        let windows = time_range::params(from, to, Windows::Every(WINDOW));
         let params = Some(request_params(built.iter(), windows.clone()));
         let series = match &source {
             CatalogSeries::Bars(_) => None,
@@ -839,29 +928,29 @@ where
         };
         let id = match source {
             CatalogSeries::Bars(source) => {
-                actor.request_bars(source, Some(start), Some(now), None, None, params)?
+                actor.request_bars(source, Some(from), Some(to), None, None, params)?
             }
             CatalogSeries::Ticks(tick) => match tick.data {
                 NautilusDataType::TradeTick => actor.request_trades(
                     tick.instrument_id,
-                    Some(start),
-                    Some(now),
+                    Some(from),
+                    Some(to),
                     None,
                     None,
                     params,
                 )?,
                 NautilusDataType::QuoteTick => actor.request_quotes(
                     tick.instrument_id,
-                    Some(start),
-                    Some(now),
+                    Some(from),
+                    Some(to),
                     None,
                     None,
                     params,
                 )?,
                 NautilusDataType::OrderBookDepth => actor.request_book_depth(
                     tick.instrument_id,
-                    Some(start),
-                    Some(now),
+                    Some(from),
+                    Some(to),
                     None,
                     None,
                     None,
@@ -881,8 +970,8 @@ where
                     })?;
                     actor.request_book_deltas(
                         id,
-                        Some(start),
-                        Some(now),
+                        Some(from),
+                        Some(to),
                         None,
                         None,
                         Some(request_params(
@@ -900,28 +989,21 @@ where
         requested.push(Requested { id, built, series });
     }
 
-    // Each series once, a root's on its front contract, as Nautilus takes no windows on custom data
-    let mut warmed: Vec<CustomSeries> = Vec::new();
-
-    for series in &requirements.custom {
-        let read = series.at(now);
-        if warmed.contains(&read) {
-            continue;
-        }
-        let (client, params) = custom_request(series)?;
+    // Each custom slice in time order; root custom series split across contract slices.
+    for CustomSlice { series, from, to } in requirements.custom_slices(start, now) {
+        let (client, params) = custom_request(&series)?;
         let id = actor.request_data(
-            read.data_type().clone(),
+            series.data_type().clone(),
             client,
-            Some(start),
-            Some(now),
+            Some(from),
+            Some(to),
             None,
             params,
         )?;
         requested.push(Requested {
-            series: Some(Series::Custom(read.data_type().clone())),
+            series: Some(Series::Custom(series.data_type().clone())),
             ..Requested::of(id)
         });
-        warmed.push(read);
     }
 
     if !requested.is_empty() {
@@ -973,15 +1055,15 @@ fn custom_request(series: &CustomSeries) -> anyhow::Result<(ClientId, Option<Par
     Ok((client, Some(params)))
 }
 
-fn undefined<A>(actor: &A, sources: &[(CatalogSeries, Vec<BarType>)]) -> Vec<InstrumentId>
+fn undefined<A>(actor: &A, sources: &[(SeriesSlice, Vec<BarType>)]) -> Vec<InstrumentId>
 where
     A: DataActor + DataActorNative,
 {
     let cache = actor.cache();
     let mut undefined: Vec<InstrumentId> = Vec::new();
 
-    for (source, _) in sources {
-        let instrument_id = source.instrument_id();
+    for (slice, _) in sources {
+        let instrument_id = slice.series.instrument_id();
         if !undefined.contains(&instrument_id) && cache.instrument(&instrument_id).is_none() {
             undefined.push(instrument_id);
         }
@@ -989,36 +1071,58 @@ where
     undefined
 }
 
-/// Returns one request per series the bars of `bar_types` are built from, none on a root. Then it
-/// returns one request per tick series at `now` (`rolls::front`) that no bar is built from.
+/// Returns one slice request per series the bars of `bar_types` are built from (none on a root),
+/// then each contract slice over `[start, now]` for every tick series (`TransitionTable::slices`),
+/// merged so a contract declared beside its root is requested once.
 fn requests(
     bar_types: &[BarType],
     ticks: &[TickSeries],
+    start: Timestamp,
     now: Timestamp,
-) -> Vec<(CatalogSeries, Vec<BarType>)> {
-    let mut requests: Vec<(CatalogSeries, Vec<BarType>)> = Vec::new();
+) -> Vec<(SeriesSlice, Vec<BarType>)> {
+    let mut built_by_source: Vec<(CatalogSeries, Vec<BarType>)> = Vec::new();
+    let mut slices: Vec<SeriesSlice> = Vec::new();
 
     for (source, bar_type) in bar_sources(bar_types).zip(bar_types) {
         // An external bar type is its own source, requested as it is, and builds nothing, as
         // Nautilus aggregates into internal bar types alone.
         let built = (source != CatalogSeries::Bars(*bar_type)).then_some(*bar_type);
-        match requests.iter_mut().find(|(of, _)| *of == source) {
+        match built_by_source.iter_mut().find(|(of, _)| *of == source) {
             Some((_, of_source)) => of_source.extend(built),
-            None => requests.push((source, built.into_iter().collect())),
+            None => {
+                slices.push(SeriesSlice {
+                    series: source.clone(),
+                    from: start,
+                    to: now,
+                });
+                built_by_source.push((source, built.into_iter().collect()));
+            }
         }
     }
 
     for tick in ticks {
-        let source = CatalogSeries::Ticks(TickSeries {
-            data: tick.data.clone(),
-            instrument_id: front(tick.instrument_id, now),
-        });
-
-        if !requests.iter().any(|(of, _)| *of == source) {
-            requests.push((source, vec![]));
+        for slice in TransitionTable::of(tick.instrument_id, start, now).slices() {
+            slices.push(SeriesSlice {
+                series: CatalogSeries::Ticks(TickSeries {
+                    data: tick.data.clone(),
+                    instrument_id: slice.instrument_id,
+                }),
+                from: slice.from,
+                to: slice.to,
+            });
         }
     }
-    requests
+
+    SeriesSlice::merged(slices)
+        .into_iter()
+        .map(|slice| {
+            let built = built_by_source
+                .iter()
+                .find(|(of, _)| *of == slice.series)
+                .map_or_else(Vec::new, |(_, built)| built.clone());
+            (slice, built)
+        })
+        .collect()
 }
 
 /// Splits `deltas`, from a response, into the batches the live stream carries.
@@ -1271,7 +1375,7 @@ mod tests {
         )));
         probe
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
             .unwrap();
         (probe, sent)
     }
@@ -1479,7 +1583,7 @@ mod tests {
 
     #[rstest]
     fn a_live_warmup_requests_deltas_at_the_book_type_of_their_venue() {
-        let deltas = tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX");
+        let deltas = tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC");
         let warmup = Warmup::live(&reading_ticks(&[], vec![deltas.clone()]));
         let (mut probe, commands) = registered();
 
@@ -1506,11 +1610,11 @@ mod tests {
         let warmup = Warmup::live(&reading_ticks(
             &["XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL"],
             vec![
-                tick(NautilusDataType::TradeTick, "GC.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GC.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GC.XCEC"),
                 tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
-                tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDelta, "GC.GLBX"),
+                tick(NautilusDataType::TradeTick, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDelta, "GC.XCEC"),
             ],
         ));
         let (mut probe, commands) = registered();
@@ -1525,15 +1629,15 @@ mod tests {
                     vec![bars],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "GCZ26.XCEC")),
                     vec![],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDepth, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDepth, "GCZ26.XCEC")),
                     vec![],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC")),
                     vec![],
                 ),
             ]
@@ -1641,7 +1745,7 @@ mod tests {
     #[rstest]
     fn a_live_warmup_asks_no_definition_for_a_custom_series_under_an_instruments_id() {
         let warmup = Warmup::live(&DataRequirements {
-            custom: vec![imbalances("NVDA.XNAS"), imbalances("GC.GLBX")],
+            custom: vec![imbalances("NVDA.XNAS"), imbalances("GC.XCEC")],
             ..reading(&[])
         });
         let (mut probe, commands) = registered();
@@ -1656,7 +1760,7 @@ mod tests {
     #[rstest]
     fn a_live_warmup_requests_a_roots_custom_series_of_the_catalog_on_its_front_contract() {
         let warmup = Warmup::live(&DataRequirements {
-            custom: vec![imbalances("GC.GLBX")],
+            custom: vec![imbalances("GC.XCEC")],
             ..reading(&[])
         });
         let (mut probe, commands) = registered();
@@ -1677,7 +1781,7 @@ mod tests {
                 request.params.is_none(),
             ),
             (
-                &DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string())),
+                &DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string())),
                 ClientId::from("CATALOG"),
                 Some(at("2026-08-09T14:30:00Z")),
                 Some(at("2026-08-10T14:30:00Z")),
@@ -1775,8 +1879,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::the_root_alone(&["GC.GLBX"])]
-    #[case::the_root_and_its_contract(&["GC.GLBX", "GCZ26.GLBX"])]
+    #[case::the_root_alone(&["GC.XCEC"])]
+    #[case::the_root_and_its_contract(&["GC.XCEC", "GCZ26.XCEC"])]
     fn a_live_warmup_requests_a_roots_custom_series_once_on_the_contract_standing_for_it(
         #[case] identifiers: &[&str],
     ) {
@@ -1784,7 +1888,7 @@ mod tests {
 
         assert_eq!(
             requested_custom(custom),
-            [us10y_under("GCZ26.GLBX").data_type().clone()]
+            [us10y_under("GCZ26.XCEC").data_type().clone()]
         );
     }
 
@@ -1923,7 +2027,7 @@ mod tests {
 
     fn delta(sequence: u64, flags: u8) -> OrderBookDelta {
         OrderBookDelta::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             BookAction::Add,
             BookOrder::new(
                 OrderSide::Buy,
@@ -1969,7 +2073,7 @@ mod tests {
 
     fn deltas_at(at: u64) -> OrderBookDeltas {
         OrderBookDeltas::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![delta(at, RecordFlag::F_LAST as u8)],
         )
     }
@@ -2147,9 +2251,9 @@ mod tests {
                 "ESM24.CME-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
             ],
             vec![
-                tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX"),
+                tick(NautilusDataType::TradeTick, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC"),
             ],
         ));
         let (mut probe, commands) = registered();
@@ -2209,6 +2313,51 @@ mod tests {
         assert!(!replayed.is_warming());
     }
 
+    #[rstest]
+    fn a_backtest_warmup_stays_on_until_the_clock_reaches_deciding_from() {
+        let start: Timestamp = "2026-08-10T14:30:00Z".parse().unwrap();
+        let deciding_from = start + SignedDuration::from_hours(1);
+        let warmup = Warmup::backtest(&reading(&["SXR8.IBIS-1-HOUR-MID-INTERNAL"]), deciding_from);
+        let mut probe = Probe {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("PROBE-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+        };
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(start.into(), true);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        probe
+            .core
+            .register(
+                TraderId::from("BARENTS-001"),
+                clock.clone(),
+                cache,
+                portfolio,
+            )
+            .unwrap();
+        let before_start = warmup.is_warming();
+
+        warmup.start(&mut probe).unwrap();
+        let at_start = warmup.is_warming();
+        let just_before = deciding_from - SignedDuration::from_nanos(1);
+        clock.borrow_mut().advance_time(just_before.into(), true);
+        let before_cutoff = warmup.is_warming();
+        clock.borrow_mut().advance_time(deciding_from.into(), true);
+        let at_cutoff = warmup.is_warming();
+
+        assert_eq!(
+            (before_start, at_start, before_cutoff, at_cutoff),
+            (false, true, true, false)
+        );
+    }
+
     type Read = (&'static str, InstrumentId, UnixNanos);
 
     #[derive(Default)]
@@ -2246,7 +2395,7 @@ mod tests {
         }
     }
 
-    const XAU: &str = "GCZ26.GLBX";
+    const XAU: &str = "GCZ26.XCEC";
     const EUR: &str = "EURUSD.ICMARKETS";
 
     /// `time` on 2026-08-10, UTC, the day `registered` starts on.
@@ -2897,7 +3046,7 @@ mod tests {
         let after = warmup.on_historical_trades(&[trade("12:30:00", "12:30:00")]);
 
         let err = format!("{err:#}");
-        for part in ["incomplete", "quotes of GCZ26.GLBX"] {
+        for part in ["incomplete", "quotes of GCZ26.XCEC"] {
             assert!(err.contains(part), "{err}");
         }
         assert!(!warmup.is_warming());
@@ -2933,7 +3082,7 @@ mod tests {
         let (last, earlier) = answered.split_last().unwrap();
         assert!(earlier.iter().all(Result::is_ok), "{earlier:?}");
         let err = format!("{:#}", last.as_ref().expect_err("out of time order"));
-        for part in ["incomplete", "quotes of GCZ26.GLBX"] {
+        for part in ["incomplete", "quotes of GCZ26.XCEC"] {
             assert!(err.contains(part), "{err}");
         }
         assert!(!warmup.is_warming());
@@ -2942,8 +3091,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::deltas("deltas of GCZ26.GLBX")]
-    #[case::depth("depth of GCZ26.GLBX")]
+    #[case::deltas("deltas of GCZ26.XCEC")]
+    #[case::depth("depth of GCZ26.XCEC")]
     #[case::custom("custom data")]
     fn the_merge_counts_what_a_tick_keeps_on_the_heap_against_its_bound(#[case] series: &str) {
         let log = Rc::new(Log::default());
@@ -2957,8 +3106,8 @@ mod tests {
             .collect();
         let row = us10y_row("10", 4.5);
         let heap = match series {
-            "deltas of GCZ26.GLBX" => 10 * size_of::<OrderBookDelta>(),
-            "depth of GCZ26.GLBX" => size_of::<OrderBookDepth>(),
+            "deltas of GCZ26.XCEC" => 10 * size_of::<OrderBookDelta>(),
+            "depth of GCZ26.XCEC" => size_of::<OrderBookDepth>(),
             _ => size_of_val(&*row.data),
         };
         let bound = size_of::<Tick>() + heap - 1;
@@ -2969,8 +3118,8 @@ mod tests {
         );
 
         let err = match series {
-            "deltas of GCZ26.GLBX" => warmup.on_historical_book_deltas(&deltas),
-            "depth of GCZ26.GLBX" => warmup.on_historical_book_depth(&[depth_made(midnight)]),
+            "deltas of GCZ26.XCEC" => warmup.on_historical_book_deltas(&deltas),
+            "depth of GCZ26.XCEC" => warmup.on_historical_book_depth(&[depth_made(midnight)]),
             _ => warmup.on_historical_data(&probe, &vec![row]),
         }
         .expect_err("past the bound");
@@ -3011,7 +3160,7 @@ mod tests {
         );
     }
 
-    const XAU_HOURS: &str = "GCZ26.GLBX-1-HOUR-MID-INTERNAL";
+    const XAU_HOURS: &str = "GCZ26.XCEC-1-HOUR-MID-INTERNAL";
 
     fn bars_and_trades() -> DataRequirements {
         reading_ticks(&[XAU_HOURS], vec![tick(NautilusDataType::TradeTick, XAU)])
@@ -3370,7 +3519,7 @@ mod tests {
             .register_message_bus();
         nautilus_serialization::ensure_custom_data_registered::<Imbalance>();
         let at = |time: &str| -> Timestamp { format!("2026-08-10T{time}Z").parse().unwrap() };
-        let data_type = DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string()));
+        let data_type = DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string()));
         let points: Vec<CustomData> = [("13:00:00", 0.5), ("13:45:00", -0.25), ("14:15:00", 0.75)]
             .map(|(time, value)| {
                 let ts = UnixNanos::from(at(time));
@@ -3539,5 +3688,291 @@ mod tests {
         );
         assert!(!backtest.time_bars_build_with_no_updates);
         assert!(!live.time_bars_build_with_no_updates);
+    }
+
+    fn registered_at(now: Timestamp) -> (Probe, TypedIntoMessageSavingHandler<DataCommand>) {
+        let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_queue_execute(),
+            handler,
+        );
+        let mut probe = Probe {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("PROBE-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+        };
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(now.into(), true);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        probe
+            .core
+            .register(TraderId::from("BARENTS-001"), clock, cache, portfolio)
+            .unwrap();
+        (probe, sent)
+    }
+
+    #[derive(Debug, Default)]
+    struct RollSequence {
+        events: RefCell<Vec<String>>,
+    }
+
+    impl ActorIndicator for RollSequence {
+        fn key(&self) -> usize {
+            std::ptr::from_ref(self).addr()
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn initialized(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        fn handle_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
+            self.events
+                .borrow_mut()
+                .push(format!("quote:{}:{}", quote.instrument_id, quote.ts_init));
+            Ok(())
+        }
+
+        fn handle_trade(&self, _trade: &TradeTick) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn handle_bar(&self, _bar: &Bar) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RollIndicator for RollSequence {
+        fn handle_roll(&self, roll: &Transition) {
+            self.events
+                .borrow_mut()
+                .push(format!("roll:{}->{}", roll.pre, roll.post));
+        }
+    }
+
+    /// GC rolls from GCQ26 into GCZ26 at 2026-07-29T00:00:00Z (`rolls/README.md`).
+    #[rstest]
+    fn a_live_warmup_crossing_a_roll_requests_each_contract_slice_and_its_definition() {
+        let at = |s: &str| -> Timestamp { s.parse().unwrap() };
+        let now = at("2026-07-30T00:00:00Z");
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![tick(NautilusDataType::QuoteTick, "GC.XCEC")],
+            custom: vec![imbalances("GC.XCEC")],
+            options: vec![],
+            warmup: DAY * 2,
+        };
+        let warmup = Warmup::live(&requirements);
+        let (mut probe, commands) = registered_at(now);
+
+        warmup.start(&mut probe).unwrap();
+
+        let defs: Vec<InstrumentId> = definitions_asked(&commands)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(
+            defs,
+            [
+                InstrumentId::from("GCQ26.XCEC"),
+                InstrumentId::from("GCZ26.XCEC")
+            ]
+        );
+
+        let quote_ranges: Vec<(InstrumentId, Option<Timestamp>, Option<Timestamp>)> = commands
+            .get_messages()
+            .into_iter()
+            .filter_map(|command| match command {
+                DataCommand::Request(RequestCommand::Quotes(request)) => {
+                    Some((request.instrument_ids[0], request.start, request.end))
+                }
+                _ => None,
+            })
+            .collect();
+        let before_roll = at("2026-07-29T00:00:00Z") - SignedDuration::from_nanos(1);
+        assert_eq!(
+            quote_ranges,
+            [
+                (
+                    InstrumentId::from("GCQ26.XCEC"),
+                    Some(at("2026-07-28T00:00:00Z")),
+                    Some(before_roll),
+                ),
+                (
+                    InstrumentId::from("GCZ26.XCEC"),
+                    Some(at("2026-07-29T00:00:00Z")),
+                    Some(now),
+                ),
+            ]
+        );
+
+        let custom_ranges: Vec<(DataType, Option<Timestamp>, Option<Timestamp>)> =
+            custom_requests(&commands)
+                .into_iter()
+                .map(|req| (req.data_type, req.start, req.end))
+                .collect();
+        assert_eq!(
+            custom_ranges,
+            [
+                (
+                    DataType::new("Imbalance", None, Some("GCQ26.XCEC".to_string())),
+                    Some(at("2026-07-28T00:00:00Z")),
+                    Some(before_roll),
+                ),
+                (
+                    DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string())),
+                    Some(at("2026-07-29T00:00:00Z")),
+                    Some(now),
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_live_warmup_crossing_a_roll_hands_rolls_in_time_order_between_pre_and_post_ticks() {
+        let at = |s: &str| -> Timestamp { s.parse().unwrap() };
+        let now = at("2026-07-30T00:00:00Z");
+        let gc = tick(NautilusDataType::QuoteTick, "GC.XCEC");
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![gc.clone()],
+            custom: vec![],
+            options: vec![],
+            warmup: DAY * 2,
+        };
+        let log = Rc::new(RollSequence::default());
+        let warmup = Warmup::live(&requirements)
+            .feeding_ticks(&[gc], Rc::clone(&log) as SharedActorIndicator)
+            .feeding_rolls(Rc::clone(&log) as Rc<dyn RollIndicator>);
+        let (mut probe, _commands) = registered_at(now);
+
+        warmup.start(&mut probe).unwrap();
+        let pre_early = UnixNanos::from(at("2026-07-28T12:00:00Z"));
+        let pre_last = UnixNanos::from(at("2026-07-29T00:00:00Z") - SignedDuration::from_nanos(1));
+        let post_first = UnixNanos::from(at("2026-07-29T00:00:00Z"));
+        let quote_of = |id: &str, ts: UnixNanos| {
+            QuoteTick::new(
+                InstrumentId::from(id),
+                Price::from("2000.0"),
+                Price::from("2000.5"),
+                Quantity::from(1),
+                Quantity::from(1),
+                ts,
+                ts,
+            )
+        };
+
+        // Post-roll slice answers before pre-roll slice to prove merge ordering across slices.
+        warmup
+            .on_historical_quotes(&[quote_of("GCZ26.XCEC", post_first)])
+            .unwrap();
+        warmup
+            .on_historical_quotes(&[
+                quote_of("GCQ26.XCEC", pre_early),
+                quote_of("GCQ26.XCEC", pre_last),
+            ])
+            .unwrap();
+        warmup.complete(&probe).unwrap();
+
+        assert_eq!(
+            *log.events.borrow(),
+            [
+                format!("quote:GCQ26.XCEC:{pre_early}"),
+                format!("quote:GCQ26.XCEC:{pre_last}"),
+                "roll:GCQ26.XCEC->GCZ26.XCEC".to_string(),
+                format!("quote:GCZ26.XCEC:{post_first}"),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_live_warmup_without_pre_roll_ticks_still_advances_the_roll_before_post_and_live_ticks() {
+        let at = |s: &str| -> Timestamp { s.parse().unwrap() };
+        let now = at("2026-07-30T00:00:00Z");
+        let gc = tick(NautilusDataType::QuoteTick, "GC.XCEC");
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![gc.clone()],
+            custom: vec![],
+            options: vec![],
+            warmup: DAY * 2,
+        };
+        let log = Rc::new(RollSequence::default());
+        let warmup = Warmup::live(&requirements)
+            .feeding_ticks(&[gc], Rc::clone(&log) as SharedActorIndicator)
+            .feeding_rolls(Rc::clone(&log) as Rc<dyn RollIndicator>);
+        let (mut probe, _commands) = registered_at(now);
+
+        warmup.start(&mut probe).unwrap();
+        let post_ts = UnixNanos::from(at("2026-07-29T12:00:00Z"));
+        let live_ts = UnixNanos::from(at("2026-07-30T00:00:01Z"));
+        let quote_of = |ts: UnixNanos| {
+            QuoteTick::new(
+                InstrumentId::from("GCZ26.XCEC"),
+                Price::from("2000.0"),
+                Price::from("2000.5"),
+                Quantity::from(1),
+                Quantity::from(1),
+                ts,
+                ts,
+            )
+        };
+
+        warmup.on_quote(&quote_of(live_ts)).unwrap();
+        warmup.on_historical_quotes(&[quote_of(post_ts)]).unwrap();
+        warmup.complete(&probe).unwrap();
+
+        assert_eq!(
+            *log.events.borrow(),
+            [
+                "roll:GCQ26.XCEC->GCZ26.XCEC".to_string(),
+                format!("quote:GCZ26.XCEC:{post_ts}"),
+                format!("quote:GCZ26.XCEC:{live_ts}"),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_live_roll_arriving_during_warmup_is_held_until_history_finishes() {
+        let at = |s: &str| -> Timestamp { s.parse().unwrap() };
+        let now = at("2026-07-30T00:00:00Z");
+        let gc = tick(NautilusDataType::QuoteTick, "GC.XCEC");
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![gc.clone()],
+            custom: vec![],
+            options: vec![],
+            warmup: DAY * 2,
+        };
+        let log = Rc::new(RollSequence::default());
+        let warmup = Warmup::live(&requirements)
+            .feeding_ticks(&[gc], Rc::clone(&log) as SharedActorIndicator)
+            .feeding_rolls(Rc::clone(&log) as Rc<dyn RollIndicator>);
+        let (mut probe, _commands) = registered_at(now);
+
+        warmup.start(&mut probe).unwrap();
+        let live_roll = Transition::after(InstrumentId::from("GC.XCEC"), now).unwrap();
+        warmup.on_roll(live_roll);
+        assert!(log.events.borrow().is_empty());
+
+        warmup.complete(&probe).unwrap();
+
+        assert_eq!(
+            *log.events.borrow(),
+            [
+                "roll:GCQ26.XCEC->GCZ26.XCEC".to_string(),
+                format!("roll:{}->{}", live_roll.pre, live_roll.post),
+            ]
+        );
     }
 }

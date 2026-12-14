@@ -7,9 +7,9 @@
 //! - Gold spot candles as 1-minute bars (`XAU/USD-COMMODITIES.LSEDGE`), a series LSE serves only as
 //!   candles.
 //! - Five minutes of the S&P 500's values as quotes (`SPX-INDICES.LSEDGE`).
-//! - The trades and quotes of GCZ6 (`GCZ26.GLBX`) from LSE's CME Globex.
+//! - The trades and quotes of GCZ6 (`GCZ26.XCEC`) from LSE's CME Globex.
 //! - On Wednesday 25 November 2026, the trades of OG's 3500 put of January 2027
-//!   (`OGF27 P3500.GLBX`) from LSE's CME Globex, and the option series of gold's third Friday
+//!   (`OGF27 P3500.XCEC`) from LSE's CME Globex, and the option series of gold's third Friday
 //!   weekly OG3 at its nearest expiry, its contracts' definitions from Databento by product.
 //! - The trades and 1-minute bars of AAPL's 355 call of 20 November 2026 from LSE's US options
 //!   (`AAPL  261120C00355000.OPRA`).
@@ -39,12 +39,12 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
-use clap::{Args, Command, FromArgMatches};
-use helix_trader::{
+use barents::{
     option_series::{OptionProduct, OptionSeries},
     strategy::requirements::{CustomSeries, DataRequirements, TickSeries},
     venues::{HistoryVenueArgs, fill_history, register_custom_data},
 };
+use clap::{Args, Command, FromArgMatches};
 use jiff::{SignedDuration, Timestamp};
 use lse::LseRow;
 use nautilus_core::UnixNanos;
@@ -61,9 +61,9 @@ const GOLD: &str = "GOLD-FUTURES.LSEDGE";
 const US10Y: &str = "US10Y-FUTURES.LSEDGE";
 const GOLD_SPOT: &str = "XAU/USD-COMMODITIES.LSEDGE";
 const SPX: &str = "SPX-INDICES.LSEDGE";
-const GCZ26: &str = "GCZ26.GLBX";
+const GCZ26: &str = "GCZ26.XCEC";
 const AAPL_CALL: &str = "AAPL  261120C00355000.OPRA";
-const OGF27_P3500: &str = "OGF27 P3500.GLBX";
+const OGF27_P3500: &str = "OGF27 P3500.XCEC";
 
 fn lse_rows(source: &str, symbol: &str) -> CustomSeries {
     let metadata = nautilus_core::Params::new(
@@ -524,8 +524,8 @@ async fn a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_datab
 
 /// OG3 lists one expiry on 25 November 2026, 18 December, so the set is its 94 calls and puts,
 /// each filled over the day. Each is defined from the 24th, the last weekday before the window,
-/// and the 25th, defining none earlier, adds one definition stamped that day, the record that it
-/// was asked (`src/venues/databento/README.md`). LSE stores three trades of its 3700 call,
+/// and the 25th, defining none earlier, adds none: its definition file is the record that it was
+/// asked (`src/venues/databento/README.md`). LSE stores three trades of its 3700 call,
 /// captured on 27 November.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento_by_product() {
@@ -538,7 +538,7 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
     let dir = tempfile::tempdir().unwrap();
     let series = OptionSeries::new(
         NautilusDataType::TradeTick,
-        InstrumentId::from("GC.GLBX"),
+        InstrumentId::from("GC.XCEC"),
         vec![OptionProduct::new("OG3").unwrap()],
         NonZeroUsize::MIN,
     )
@@ -579,14 +579,11 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
         earliest.values().all(|&defined| defined == the_24th),
         "a contract not defined from the 24th"
     );
-    let the_25th = UnixNanos::from(start);
-    assert_eq!(
-        contracts
-            .iter()
-            .filter(|contract| contract.ts_init == the_25th)
-            .count(),
-        1,
-        "the 25th's record"
+    assert!(
+        dir.path()
+            .join("databento/GLBX.MDP3/OG3.OPT/2026-11-25.definition.dbn.zst")
+            .is_file(),
+        "the 25th's definition file"
     );
     assert!(
         contracts.iter().all(
@@ -605,7 +602,7 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
     );
     let call: Vec<_> = trades
         .iter()
-        .filter(|t| t.instrument_id == InstrumentId::from("OG3Z26 C3700.GLBX"))
+        .filter(|t| t.instrument_id == InstrumentId::from("OG3Z26 C3700.XCEC"))
         .map(|t| (t.price, t.size, t.aggressor_side))
         .collect();
     assert_eq!(

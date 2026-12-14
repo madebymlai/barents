@@ -21,11 +21,11 @@ use lse::{
         AAPL_CALL, AAPL_CALL_MINUTES, AAPL_CALL_TRADES, AAPL_DIVIDENDS, AAPL_FACTORS,
         AAPL_FINANCIAL_REPORTS, AAPL_PUT_2027, AHMA_COMPANY_PROFILES, API_KEY,
         AUGB10Y_SOVEREIGN_YIELDS, CME_API_KEY, DATA_UNAVAILABLE, DATA_UNAVAILABLE_QUOTES,
-        DATA_UNAVAILABLE_TODAY, DATE_NOT_TRADING, EXPORT_TOO_WIDE, GCZ26, GCZ26_BOOK, GCZ26_ORDERS,
-        GCZ26_QUOTES, GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES,
-        GOLD_TRADES, HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse,
-        MockLseSocket, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES,
-        OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
+        DATA_UNAVAILABLE_TODAY, EXPORT_TOO_WIDE, GCZ26, GCZ26_BOOK, GCZ26_ORDERS, GCZ26_QUOTES,
+        GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES, GOLD_TRADES,
+        HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse, MockLseSocket,
+        NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES, OGF27_P3500,
+        OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
         PAIRS_CME_OPTIONS_GCG7_REST, PAIRS_CME_OPTIONS_GCG27, PAIRS_GCZ6, PLAN_REQUIRED,
         PLAN_REQUIRED_NASDAQ, REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS,
         SYMBOL_UNKNOWN, SocketAction, TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR,
@@ -934,7 +934,7 @@ const GOLD_SPOT_MINUTE_BARS: &str = "XAU/USD-COMMODITIES.LSEDGE-1-MINUTE-LAST-EX
 async fn the_factory_creates_the_client_named_lse_on_no_venue() {
     let lse = MockLse::start(vec![]);
 
-    let (client, _) = connected(&lse, true).await;
+    let (client, _events) = connected(&lse, true).await;
 
     assert_eq!(client.client_id(), ClientId::from("LSE"));
     assert_eq!(client.venue(), None);
@@ -1011,18 +1011,14 @@ async fn a_stopped_client_connects_again_and_answers_requests() {
     assert_eq!(trades_of(&envelope).data.len(), 6);
 }
 
-/// The 20th's hour is one LSE holds no session of.
 #[tokio::test]
-async fn a_window_over_midnight_is_asked_a_utc_day_at_a_time() {
-    let lse = MockLse::start(vec![
-        Reply::refusal(404, DATE_NOT_TRADING),
-        Reply::file(GOLD_TRADES),
-    ]);
+async fn a_window_over_days_is_one_export() {
+    let lse = MockLse::start(vec![Reply::file(GOLD_TRADES)]);
     let (client, mut events) = connected(&lse, true).await;
 
     client
         .request_trades(trades(
-            "2026-10-20T23:00:00Z",
+            "2026-10-18T23:00:00Z",
             "2026-10-21T00:59:59.999999999Z",
         ))
         .unwrap();
@@ -1030,23 +1026,12 @@ async fn a_window_over_midnight_is_asked_a_utc_day_at_a_time() {
     let envelope = next_envelope(&mut events).await;
     assert_eq!(envelope.failure_reason(), None);
     assert_eq!(trades_of(&envelope).data.len(), 6);
-    let asked: Vec<_> = lse
-        .calls()
-        .iter()
-        .map(|call| {
-            (
-                call.param("from").unwrap().to_string(),
-                call.param("to").unwrap().to_string(),
-            )
-        })
-        .collect();
-    let day = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let [call] = &lse.calls()[..] else {
+        panic!("{:?}", lse.calls())
+    };
     assert_eq!(
-        asked,
-        [
-            day("2026-10-20T23:00:00Z", "2026-10-21T00:00:00Z"),
-            day("2026-10-21T00:00:00Z", "2026-10-21T01:00:00Z"),
-        ]
+        (call.param("from"), call.param("to")),
+        (Some("2026-10-18T23:00:00Z"), Some("2026-10-21T01:00:00Z"))
     );
 }
 
@@ -1935,7 +1920,7 @@ async fn an_options_chain_s_history_is_refused_by_name_unasked_lse_serving_it_no
 }
 
 #[rstest]
-#[case::not_of_lse_s_rows(DataType::new("Imbalance", None, Some("GC.v.0.GLBX".into())))]
+#[case::not_of_lse_s_rows(DataType::new("Imbalance", None, Some("GC.v.0.XCEC".into())))]
 #[case::naming_no_source(DataType::new(LseRow::type_name_static(), None, Some("US10Y".into())))]
 #[tokio::test]
 async fn custom_data_not_of_lse_s_rows_or_naming_no_source_fails_naming_its_type_unasked(
@@ -2089,11 +2074,8 @@ async fn only_whole_candles_are_asked() {
 }
 
 #[tokio::test]
-async fn candles_over_midnight_are_asked_a_utc_day_at_a_time() {
-    let lse = MockLse::start(vec![
-        Reply::refusal(404, DATA_UNAVAILABLE),
-        Reply::refusal(404, DATA_UNAVAILABLE),
-    ]);
+async fn candles_over_midnight_are_one_export() {
+    let lse = MockLse::start(vec![Reply::refusal(404, DATA_UNAVAILABLE)]);
     let (client, mut events) = connected(&lse, true).await;
 
     client
@@ -2106,13 +2088,12 @@ async fn candles_over_midnight_are_asked_a_utc_day_at_a_time() {
 
     let envelope = next_envelope(&mut events).await;
     assert_eq!(envelope.failure_reason(), None);
-    let day = |from: &str, to: &str| (from.to_string(), to.to_string());
     assert_eq!(
         asked_windows(&lse),
-        [
-            day("2026-10-20T23:58:00Z", "2026-10-21T00:00:00Z"),
-            day("2026-10-21T00:00:00Z", "2026-10-21T00:01:00Z"),
-        ]
+        [(
+            "2026-10-20T23:58:00Z".to_string(),
+            "2026-10-21T00:01:00Z".to_string()
+        )]
     );
 }
 
@@ -3408,7 +3389,7 @@ async fn an_xnas_stock_s_orders_are_its_book_deltas_asked_by_its_ticker_with_the
     );
 }
 
-/// LSE's refusal of Nasdaq TotalView to the keys helix holds (the free key and the CME Group Lite+
+/// LSE's refusal of Nasdaq TotalView to the keys barents holds (the free key and the CME Group Lite+
 /// key), captured alike.
 #[tokio::test]
 async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_is_the_request_s_failure_naming_nasdaq_lite() {
@@ -3425,4 +3406,215 @@ async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_is_the_request_s_failure_namin
     for part in ["403", "plan-required", "required plan: Nasdaq Lite"] {
         assert!(reason.contains(part), "{part}: {reason}");
     }
+}
+
+#[tokio::test]
+async fn connect_rolls_back_if_a_socket_closes_terminally_before_connect_returns() {
+    use std::sync::Arc;
+
+    let data = Arc::new(MockLseSocket::start(|connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("auth") {
+            let mut actions = socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame);
+            actions.push(SocketAction::Hold);
+            actions.push(SocketAction::Send(
+                r#"{"type":"error","code":"CONNECTION_REPLACED","message":"replaced"}"#.to_owned(),
+            ));
+            actions.push(SocketAction::Close(1008, "connection replaced".to_owned()));
+            return actions;
+        }
+        socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame)
+    }));
+    let data_peer = Arc::clone(&data);
+    let london = MockLseSocket::start(move |connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("auth") {
+            data_peer.release();
+            data_peer.wait_closed(1);
+        }
+        socket_answer(WS_AUTHENTICATED_LONDON, WS_TICKS_LONDON, frame)
+    });
+    let config = LseDataClientConfig::builder()
+        .api_key(SecretString::from(API_KEY))
+        .base_url_ws_data(data.url().to_string())
+        .base_url_ws_london(london.url().to_string())
+        .stream_ids(vec![
+            InstrumentId::from(GOLD_FUTURES),
+            InstrumentId::from("VOD-UK_STOCKS.LSEDGE"),
+        ])
+        .build();
+    let (mut client, connected, _events) = connecting(&config, vec![gold_futures()]).await;
+
+    assert!(
+        connected.is_err(),
+        "connect succeeded after data-ws closed terminally before london-ws finished"
+    );
+    assert!(client.is_disconnected());
+    assert!(
+        london.received().iter().any(|(c, _)| *c == 0),
+        "london-ws was never opened during attempt 1"
+    );
+    london.wait_closed(1);
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(london.received().iter().any(|(c, _)| *c == 1));
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_rolls_back_when_data_receiver_closes_during_connect() {
+    use std::sync::Mutex;
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(Some(release_rx));
+    let data =
+        MockLseSocket::start(|_, frame| socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame));
+    let london = MockLseSocket::start(move |connection, frame| {
+        if connection == 0
+            && frame["action"].as_str() == Some("auth")
+            && let Some(rx) = release_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        socket_answer(WS_AUTHENTICATED_LONDON, WS_TICKS_LONDON, frame)
+    });
+    let config = LseDataClientConfig::builder()
+        .api_key(SecretString::from(API_KEY))
+        .base_url_ws_data(data.url().to_string())
+        .base_url_ws_london(london.url().to_string())
+        .stream_ids(vec![
+            InstrumentId::from(GOLD_FUTURES),
+            InstrumentId::from("VOD-UK_STOCKS.LSEDGE"),
+        ])
+        .build();
+    let events = events();
+    let factory = LseDataClientFactory::new();
+    let mut client = factory
+        .create(
+            factory.name(),
+            &config,
+            cache_of(vec![gold_futures()]),
+            node_clock(),
+        )
+        .unwrap();
+
+    let result = {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        tokio::select! {
+            res = &mut connect => panic!("connect finished before london-ws auth was released: {res:?}"),
+            _ = london.wait_until(|r| r.iter().any(|(c, f)| *c == 0 && f["action"] == "auth")) => {}
+        }
+        // Synchronously close the event receiver while connect is parked on london-ws
+        drop(events);
+        release_tx.send(()).unwrap();
+        connect.await
+    };
+
+    assert!(
+        result.is_err(),
+        "connect succeeded after data event receiver closed"
+    );
+    assert!(client.is_disconnected());
+    data.wait_closed(1);
+    london.wait_closed(1);
+}
+
+#[tokio::test]
+async fn repeated_connect_waits_for_recovering_socket_then_retry_succeeds() {
+    use std::{future::Future, sync::Mutex};
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(Some(release_rx));
+    let socket = MockLseSocket::start(move |connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("subscribe") {
+            return vec![SocketAction::Close(1012, "restart".to_owned())];
+        }
+
+        if connection == 1
+            && frame["action"].as_str() == Some("auth")
+            && let Some(rx) = release_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        data_ws_answer(frame)
+    });
+    let (mut client, connected, _events) = streaming(&socket, &[GOLD_FUTURES], true).await;
+    connected.unwrap();
+    assert!(client.is_connected());
+
+    client.subscribe_quotes(quotes_of(&[GOLD_FUTURES])).unwrap();
+    socket
+        .wait_until(|received| {
+            received
+                .iter()
+                .any(|(c, frame)| *c == 1 && frame["action"].as_str() == Some("auth"))
+        })
+        .await;
+
+    assert!(
+        client.is_disconnected(),
+        "LSE client reported connected while socket was recovering"
+    );
+
+    tokio::time::pause();
+    let timed_out = client.connect().await;
+    tokio::time::resume();
+    assert!(
+        timed_out.is_err(),
+        "repeated connect succeeded while socket was still recovering"
+    );
+    assert!(client.is_disconnected());
+
+    {
+        let retry = client.connect();
+        tokio::pin!(retry);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            retry.as_mut().poll(&mut cx).is_pending(),
+            "retry did not wait on recovering socket"
+        );
+        release_tx.send(()).unwrap();
+        retry.await.unwrap();
+    }
+    assert!(client.is_connected());
+    assert!(
+        socket.received().iter().all(|(c, _)| *c <= 1),
+        "retry tore down recovering socket instead of waiting on connection 1"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_rebuilds_after_terminal_socket_close() {
+    let socket = MockLseSocket::start(|connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("subscribe") {
+            return vec![
+                SocketAction::Send(
+                    r#"{"type":"error","code":"KEY_REVOKED","message":"revoked"}"#.to_owned(),
+                ),
+                SocketAction::Close(1008, "revoked".to_owned()),
+            ];
+        }
+        data_ws_answer(frame)
+    });
+    let (mut client, connected, _events) = streaming(&socket, &[GOLD_FUTURES], true).await;
+    connected.unwrap();
+
+    client.subscribe_quotes(quotes_of(&[GOLD_FUTURES])).unwrap();
+    wait_until_async(
+        || {
+            let disconnected = client.is_disconnected();
+            async move { disconnected }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(
+        socket.received().iter().any(|(c, _)| *c == 1),
+        "retry did not reopen socket after terminal close"
+    );
+    client.disconnect().await.unwrap();
 }

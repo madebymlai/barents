@@ -14,22 +14,23 @@
 # strategy_id = "MODEL_CROSS-001"
 
 [data]
-# The series read, as Model EMA's: hourly bars of the mid of each
-# instrument, each giving the model its two averages. The cross reads the
-# bars of the traded instrument, which are listed once.
+# The series read, as Model EMA's: hourly LAST bars built from IB's 1-minute
+# external TRADES bars of each ETF, each giving the model its two averages.
+# LAST bars carry no quoted spread in backtests or dataset builds. The cross
+# reads the bars of the traded instrument, which are listed once.
 series = [
-  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-  { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+  { data = "bars", instrument_id = "GLD.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
+  { data = "bars", instrument_id = "SPY.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
 ]
-# Model EMA's, in calendar time: 14 days hold about 230 of gold's hourly
-# bars across its weekend closure, enough for the slow averages' 30 bars and
-# the target's ATR to forget where a replay started, a holiday weekend
-# included.
-warmup = "336h"
+# Model EMA's, in calendar time: 21 days hold 15 weekdays (~240 full-session
+# hourly bars on NYSE Arca), enough for the 30-bar slow averages and the
+# target's ATR to forget where a replay started, a holiday weekend included.
+warmup = "504h"
 
 # The model's two averages of each bars series' closes, Nautilus
 # ExponentialMovingAverages, as Model EMA's: features named after their
-# bars and their table, XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL:fast and so on.
+# bars and their table,
+# GLD.ARCX-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL:fast and so on.
 [indicators.fast]
 period = 10
 
@@ -54,7 +55,7 @@ fast_period = 10
 slow_period = 30
 
 [trade]
-instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+instruments = [{ instrument_id = "GLD.ARCX" }]
 risk = "0.5%"
 
 [model]
@@ -62,21 +63,21 @@ risk = "0.5%"
 # decision, dataset row, score or trade.
 decision = { every = "1h" }
 target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = { period = 14, ma_type = "WILDER" } }, limit = "45m" }
-# Averages of 10 and 30 hourly closes cross about once in 28 hours of a
-# random walk, near one row a trading day of gold's 23 hours. So the
-# models are retrained weekly on the last 180 days, about 128 weekdays and
-# 105 rows, calibrated out of fold over them in 5 folds of about 21 rows.
+# Averages of 10 and 30 hourly closes cross about once in 28 bars of a
+# random walk. Across NYSE Arca's 16-hour full session, 240 calendar days
+# (~170 weekdays, ~2,700 hourly bars) yield roughly 95 rows, calibrated out
+# of fold in 5 folds of ~19 rows (~76 training rows a fold).
 retrain = "168h"
-dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+dataset = { commission = { per_quantity = "0.005 USD" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
-window = "4320h"
+window = "5760h"
 # A train fails, publishing nothing, if a fold's models are fitted on fewer
 # than 20 independent horizons.
 min_horizons = 20
 # LightGBM's trees of up to 4 leaves weighing at least 20.0 horizons (and
-# the default 20 raw rows) over 100 rounds at a rate of 0.05: a fold's 84
-# horizons or so split into up to four leaves, too few for the learner's
-# default min_sum_hessian_in_leaf of 200.0.
+# the default 20 raw rows) over 100 rounds at a rate of 0.05: a fold's ~76
+# horizons split into up to four leaves, too few for the learner's default
+# min_sum_hessian_in_leaf of 200.0.
 learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_sum_hessian_in_leaf = 20.0 }

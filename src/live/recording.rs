@@ -7,6 +7,12 @@
 //! - The files are promoted into the catalog daily and on a clean stop, then deleted.
 //! - The retrain actor checks catalog coverage, not staged rows (`model::launcher`).
 //!
+//! Rows sharing a `ts_init` reach the catalog together. A daily promotion holds back the rows of
+//! each data type at its newest `ts_init`, as Nautilus' interval promotion does while
+//! `use_ts_event_for_ts_init` is off. They are promoted once a later row of that type arrives,
+//! from any instrument, or on a clean stop. So an instrument alone in its type that goes quiet
+//! for a weekend keeps its last rows staged until its next row.
+//!
 //! Each promotion names its files by their rows. So a series leaves a daily sliver between files,
 //! and the catalog counts that sliver as missing. The live warmup and fill-catalog ask the venue
 //! for it once and write the answer back.
@@ -63,6 +69,8 @@ impl Recording {
             "the staging directory {staging} is inside the catalog {}: give one outside it",
             catalog.path()
         );
+        // `use_ts_event_for_ts_init` stays off: with it on, Nautilus seals each staged file whole
+        // at a promotion, splitting rows that share a `ts_init` across files the catalog refuses
         let mut streaming = StreamingConfig::new(
             staging.to_owned(),
             Some(catalog.clone()),
@@ -160,7 +168,8 @@ pub(super) fn promote_staged(node: &mut LiveNode) -> anyhow::Result<()> {
 
 const FLUSH_INTERVAL_MS: u64 = 1_000;
 
-/// A series gains one file and one sliver a day, and staging holds at most a day.
+/// A series gains one file and one sliver a day, and staging holds at most a day, apart from the
+/// rows each data type holds back at its newest `ts_init`.
 const PROMOTION_INTERVAL: SignedDuration = SignedDuration::from_hours(24);
 
 const STREAMED: [NautilusDataType; 9] = [
@@ -301,7 +310,7 @@ mod tests {
     #[rstest]
     fn a_trader_keeps_its_instance_id_across_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let trader_id = TraderId::from("HELIX-001");
+        let trader_id = TraderId::from("BARENTS-001");
         let first = recording(dir.path().join("staging"))
             .instance_id(trader_id)
             .unwrap();
@@ -315,8 +324,12 @@ mod tests {
     fn each_trader_has_its_own_instance_id() {
         let dir = tempfile::tempdir().unwrap();
         let recording = recording(dir.path().join("staging"));
-        let first = recording.instance_id(TraderId::from("HELIX-001")).unwrap();
-        let second = recording.instance_id(TraderId::from("HELIX-002")).unwrap();
+        let first = recording
+            .instance_id(TraderId::from("BARENTS-001"))
+            .unwrap();
+        let second = recording
+            .instance_id(TraderId::from("BARENTS-002"))
+            .unwrap();
         assert_ne!(first, second);
     }
 
@@ -324,12 +337,12 @@ mod tests {
     fn an_instance_id_file_without_an_instance_id_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let recording = recording(dir.path().join("staging"));
-        let trader_id = TraderId::from("HELIX-001");
+        let trader_id = TraderId::from("BARENTS-001");
         recording.instance_id(trader_id).unwrap();
         for entry in std::fs::read_dir(&recording.staging).unwrap() {
             std::fs::write(entry.unwrap().path(), "not an id").unwrap();
         }
         let err = format!("{:#}", recording.instance_id(trader_id).unwrap_err());
-        assert!(err.contains("HELIX-001"), "{err}");
+        assert!(err.contains("BARENTS-001"), "{err}");
     }
 }

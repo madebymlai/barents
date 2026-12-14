@@ -1,55 +1,55 @@
 # Databento definitions
 
-`fill-catalog` fills the definitions of `GLBX` instruments (CME Globex), `XNAS` instruments (Nasdaq TotalView stocks) and `OPRA` instruments (US option contracts) from Databento's `GLBX.MDP3`, `XNAS.ITCH` and `OPRA.PILLAR` datasets. It runs through the [node fill](../../catalog/README.md): each request names Databento's client, and Nautilus' data engine writes each answer back to the catalog.
+`fill-catalog` downloads catalog instrument definitions for the CME Group venues (`XCME`, `XCBT`, `XNYM`, `XCEC`; CME Globex), `XNAS` (Nasdaq TotalView), and `OPRA` (US options) from Databento's `GLBX.MDP3`, `XNAS.ITCH`, and `OPRA.PILLAR` datasets through the [node fill](../../catalog/README.md). Each request targets Databento's client explicitly, and Nautilus' data engine writes responses back to the catalog.
 
-These instruments' history and live data are [LSE](../lse/README.md)'s, and [IB](../ib/README.md) trades them (see the [routing table](../mod.rs)). A contract's definition is asked in LSE's fill of its series, before them, over the span of what the catalog lacks of them. Once the catalog holds it, Nautilus answers later requests from it and Databento is not asked.
+Market history and live streams for these venues come from [LSE](../lse/README.md), and execution routes through [IB](../ib/README.md) (see the [routing table](../mod.rs)). Once a definition is stored in the catalog, Nautilus serves future requests locally without querying Databento.
 
-Set `DATABENTO_API_KEY` in the environment or `.env`. The key, and each dataset's end, are read whenever a `GLBX`, `XNAS` or `OPRA` series lacks something.
+Set `DATABENTO_API_KEY` in the environment or `.env`. Barents reads the key and queries each dataset's available range whenever a CME Group, `XNAS`, or `OPRA` series has missing data.
 
 ## Definition window
 
-Before starting the node, the fill reads the available end of each dataset it asks. A dataset lags real time and Databento refuses a request past its end, so a definition window that reaches past it, as a fill ending today does, is asked up to the end instead.
-
-That window holds at least the last whole UTC day. Databento's historical API gives a snapshot of every definition active at each UTC midnight, Monday to Friday, and a definition holds over its contract's life. A whole day is therefore guaranteed to carry every definition active in it ("Instrument definitions" in Databento's docs).
-
-The series of that window are LSE's, whose tail LSE's client answers unwritten until LSE has loaded it. The same dataset-end rule applies to LSE's `GLBX` fills (see [LSE](../lse/README.md)).
+Before starting the node fill, Barents queries each dataset's available `[start, end)` range because Databento lags real time and rejects requests outside the dataset bounds. Every single-instrument definition request ends at the end of its UTC day (clamped before the dataset's end) and starts at UTC midnight at least `WEEKDAYS_BEFORE` (5) weekdays before that day (clamped to the dataset's start, keeping earlier starts intact). Because Databento publishes daily snapshots at Monday-to-Friday UTC midnight (and at session open on `OPRA.PILLAR`, skipping exchange holidays) and Nautilus returns the latest record in the window, this avoids empty answers on `+1 ns` post-midnight gaps, intraday slivers, weekends, and exchange holidays.
 
 ## Instrument IDs
 
-Backtest and live IDs must be chosen deliberately: Databento's default venue differs from IB's (see [instrument identity](../../catalog/README.md#instrument-identity)).
+Catalog and live instrument IDs must match (see [Instrument identity](../../catalog/README.md#instrument-identity)):
 
-- **Futures.** A dated contract is stored under its own ID, in Nautilus' two-digit year (`GCZ26.GLBX`). A rolled root fills its dated contracts over their slices, not the root itself. LSE refuses a Databento continuous symbol (`GC.v.0.GLBX`), naming it; read the root (`GC.GLBX`) through the [roll calendar](../../rolls/README.md) (see [LSE](../lse/README.md)).
-- **Stocks.** A stock is stored under its ticker under `XNAS` (`NVDA.XNAS`), the venue of the `XNAS.ITCH` publisher. A share class follows a space (`BRK B.XNAS`), as Nautilus' client writes Databento's `BRK.B` by default (`share_class_space`), because a dot separates symbol and venue. It is an `Equity` in round lots, Databento's `min_lot_size_round_lot`. Databento sends a stock's definition more than once a day, and Nautilus' Databento client answers with the last record of the window asked and fails a window holding none (`Instrument not found`).
-- **OPRA options.** An option is stored under its padded OSI symbol under `OPRA` (`AAPL  261120C00355000.OPRA`), the venue of the `OPRA.PILLAR` publisher. Databento's record gives no multiplier, so Nautilus' decoder gives the definition a standard contract's 100 shares (`decode_option_multiplier`), and a cent tick, the record giving none either. The underlying is the root Databento's record names: `SPXW` for weeklies, `SPX` for monthlies.
-- **GLBX options.** An option is stored under the ID Nautilus' decoder writes: its future's code in the two-digit year, then its right and strike (`OGF27 P3500.GLBX`, raw symbol `OGF7 P3500`). The underlying is the dated future it exercises into (`GCG27`), and the multiplier is Databento's `unit_of_measure_qty`; the decoder skips a GLBX option that defines none.
+- **CME Group venues**: Databento's client and Barents' reads of its DBN files key each `GLBX.MDP3` instrument under its definition's exchange MIC (`use_exchange_as_venue`), the MIC IB's adapter gives its exchange and LSE's client is asked by. `XCME`, `XCBT`, `XNYM`, and `XCEC` resolve to `GLBX.MDP3` by Nautilus' default venue-to-dataset mappings. Databento's inter-exchange spread venues (`CBCM`, `NYUM`, `XFXS`) have no routing row.
+- **Futures**: Dated contracts use Nautilus' two-digit year format (`GCZ26.XCEC`). Roots fill their dated contracts per slice; Databento continuous symbols (`GC.v.0.XCEC`) are rejected by LSE, so use calendar roots (`GC.XCEC`; see [Rolls](../../rolls/README.md)).
+- **Equities (`XNAS`)**: Ticker under `XNAS` (`NVDA.XNAS`), with share classes separated by a space (`BRK B.XNAS`, matching Nautilus' default `share_class_space` because `.` separates symbol and venue). Stored as `Equity` in round lots (`min_lot_size_round_lot`). Nautilus returns the last record in the window and errors if none exists (`Instrument not found`).
+- **OPRA options (`OPRA`)**: Padded OSI symbol under `OPRA` (`AAPL  261120C00355000.OPRA`). Because Databento OPRA records omit multiplier and tick size, Nautilus sets standard defaults of 100 shares (`decode_option_multiplier`) and `$0.01` tick. The underlying is the root Databento reports (`SPXW` for weeklies, `SPX` for monthlies).
+- **CME Group options**: Two-digit future code, space, right, and strike (`OGF27 P3500.XCEC`, raw symbol `OGF7 P3500`), with the underlying set to the target dated future (`GCG27`) and multiplier from `unit_of_measure_qty`. Contracts without a defined multiplier are skipped.
 
 ## Option definitions
 
-An option series' products are defined before the node runs (`DatabentoHistory::write_option_definitions`). Each product is asked of Databento's historical API by its parent symbol (`OG.OPT` of `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`, Nautilus' `DatabentoHistoricalClient::get_range_instruments`), a UTC day at a time, from the last weekday before the window on which Databento defines contracts (`definitions_from`) to the end of the window's last day, within the dataset's end. Nautilus decodes each contract of the answer under its own ID (`OG3Z26 C3700.GLBX`).
+Option series definitions download before the node fill starts (`DatabentoHistory::write_option_definitions`). Because Nautilus' Databento data client cannot expand parent symbols via `request_instrument` without querying the entire dataset, Barents fetches daily parent-symbol DBN files (for example, `OG.OPT` on `GLBX.MDP3` or `SPXW.OPT` on `OPRA.PILLAR`) and decodes them with `DatabentoDataLoader` under the exchange MIC (`databento::read_options`), as the client keys them. Files stored under `databento/` are re-read under the MIC.
 
-The catalog gets each option contract's first definition in that span, with user-defined spreads left out, unless it already holds one as early. An earlier definition is written beside the stored ones, because Nautilus' catalog keys a contract's definitions by `ts_init` and the set counts the contract from its earliest ([option series](../../option_series/README.md#replay)). The node fill then answers each contract's definition from the catalog.
+For each option contract (excluding user-defined spreads), Barents writes its earliest definition in the span unless an equally early definition already exists in the catalog, preserving earliest-listing `ts_init` semantics ([Option series replay](../../option_series/README.md#replay)).
 
-Temporary, helix-trader#93: Nautilus' Databento client asks Databento by a parent symbol in `request_instrument`, then keeps only the instruments whose ID is the one asked, none of a parent's, failing the request with `Instrument not found` (nautilus_trader's `crates/adapters/databento/src/data.rs`, `requested_instrument`).
+### Relisted contracts
+
+CME occasionally terminates a listing early and relists the same symbol with different terms (for example, `OGF27` strikes moved from `GCM7` to `GCG7` in February 2025). Databento emits terminated listings with an expiration earlier than the message timestamp.
+
+`Listings` processes definitions chronologically and keeps the first definition of the latest active listing:
+
+- Terminated definitions (`expiration < ts_sent`) end the prior listing and are not written.
+- A subsequent definition with new terms replaces the ended listing; changed terms without a prior termination log a warning and keep the original listing.
+- If a catalog already holds an ended listing and a later fill discovers a relisting, the fill fails naming the contract (because Nautilus cannot delete catalog definitions, remove that contract's directory under `option_contract/` and refill). Backfilling earlier dates preserves an already-stored relisting.
 
 ### Session-day lookback
 
-A contract counts from the first refresh at or after its definition, midnight UTC ([option series](../../option_series/README.md#the-set)). Databento defines every listed contract each day its venue holds a session: `GLBX.MDP3` in its snapshot at midnight UTC and `OPRA.PILLAR` as OPRA's session opens.
+Contracts join an active option set at the first midnight UTC refresh at or after their earliest definition ([Option series contract set](../../option_series/README.md#contract-set)). To catch contracts listed before `--start` (especially across weekends, holidays, or OPRA's morning definition release), Barents steps backward weekday by weekday until at least one product on the venue returns definitions, capped at `WEEKDAYS_BEFORE` weekdays (one week) without needing an exchange holiday calendar.
 
-The window's own days would define a contract listed before the window too late: on OPRA always, on GLBX from a start past midnight, and on both from a weekend or a holiday. So the fill asks the weekday before the window too, and each earlier weekday while no product of the venue gets a definition. A contract defined there counts from the window's start.
+### Cached DBN files
 
-- A session day is told by its definitions alone, with no holiday calendar.
-- A venue's products are judged together, since one product may have nothing listed on a session's day.
-- The lookback is at most `WEEKDAYS_BEFORE` weekdays, a week, longer than the four weekdays US exchanges once stayed closed in a row. With no definition on any of them, no product of the venue had a contract listed that the window could miss. The fill goes on to the window's days, and the set holds none until one is defined.
+Daily downloads cache at `databento/<dataset>/<parent_symbol>/<date>.definition.dbn.zst` inside the catalog directory (`DefinitionFiles`):
 
-### Refill record
-
-The catalog's definitions are the record of the days asked, so a refill asks only the days not asked before.
-
-- A product is not asked again for a whole UTC day the catalog holds a definition of its contracts stamped in.
-- A day Databento defines contracts on, none earlier than stored, gets one more definition, the first of its answer, stamped that day. It changes no set, which counts a contract from its earliest, and Nautilus' own parent request would store every day's alike.
-- A day the dataset ends within is not asked, so it leaves no record and is asked once complete. A contract first defined in it counts from the next midnight's refresh anyway, whose definitions define it again.
-- A day Databento defines nothing on writes nothing and is asked again, at no cost, since Databento charges per record.
+- Refills reuse cached files and only query Databento for missing days (delete a file to force a re-download).
+- Empty non-session days (such as Saturdays) save as empty files so they are not re-queried; incomplete current days past dataset end are skipped until complete.
+- Downloads write to a temporary sibling file and rename atomically on completion.
+- Fills make two streaming passes (selecting definitions from lightweight metadata first, then batch-writing chosen definitions and querying only referenced contracts from the catalog) so memory scales at roughly 100 bytes per contract.
+- Transient 5xx errors (such as `504`), timeouts, and connection drops retry with backoff via Nautilus' `RetryManager`; other errors abort the fill naming the day.
 
 ## Tests
 
-Offline tests of a definition's window within the dataset's end and of the requests Databento takes are in `src/venues/databento`, with the captured definitions in its `test_data/`. The `GLBX`, `XNAS` and `OPRA` fills against mock Databento and LSE peers are in `src/venues/lse`, the option series' tests in `src/option_series`, and the drift tests of IB's definitions against Databento's in `src/venues/ib`.
+Unit and fixture tests live in `src/venues/databento` (with captured definitions in `test_data/`). Mock-peer CME Group, `XNAS`, and `OPRA` fills live in `src/venues/lse`, option series tests in `src/option_series`, and IB-vs-Databento definition parity tests in `src/venues/ib`.

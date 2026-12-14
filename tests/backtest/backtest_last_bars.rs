@@ -7,7 +7,7 @@
 //! quotes, the ask 620.65). At 17:00 the time alert sells 10 at 624.90 (on quotes, the bid
 //! 624.85). The trades from 624.01 to 624.90 touch neither exit.
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     strategy::{
         DataConfig, Series,

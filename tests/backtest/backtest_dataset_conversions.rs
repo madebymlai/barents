@@ -13,14 +13,16 @@
 //! - On the flat quotes neither exit is reached, and each side closes at its limit across the
 //!   spread, losing 0.20 USD an ounce plus the commission on its two fills at 30 USD per million.
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     model::{
-        ModelStrategy,
         handle::{Mode, SettledRows},
         targets::TargetRow,
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig},
+    strategy::{
+        Runnable,
+        model_ema::{ModelEma, ModelEmaConfig},
+    },
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_model::{
@@ -110,7 +112,10 @@ fn rows() -> Vec<TargetRow> {
         ..ic::backtest(&catalog)
     };
     let rows = SettledRows::default();
-    let mode = Mode::Dataset { rows: rows.clone() };
+    let mode = Mode::Dataset {
+        rows: rows.clone(),
+        deciding_from: Timestamp::UNIX_EPOCH,
+    };
 
     backtest
         .run_dataset(ModelEma::new(config, mode).unwrap())

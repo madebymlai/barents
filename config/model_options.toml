@@ -1,24 +1,25 @@
-# Model option flow (`src/strategy/examples/model_option_flow/`), read into
-# `ModelOptionFlowConfig`: the example strategy of an option series. It
-# trades IC's gold on a model of the flow of gold's options on CME, the
-# premium their trades paid, signed by side and weighted by delta:
-#   cargo run --release -- fill-catalog model_option_flow --config config/model_option_flow.toml --start ... --end ...
-#   cargo run --release -- train model_option_flow --config config/model_option_flow.toml --from ... --to ...
-#   cargo run --release -- backtest model_option_flow --config config/model_option_flow.toml ...
+# Model options (`src/strategy/examples/model_options/`), read into
+# `ModelOptionsConfig`: the example strategy of an option series. It trades
+# the GLD gold ETF on IB from a model of the flow of gold's options on CME,
+# the premium their trades paid, signed by side and weighted by delta:
+#   cargo run --release -- fill-catalog model_options --config config/model_options.toml --start ... --end ...
+#   cargo run --release -- train model_options --config config/model_options.toml --from ... --to ...
+#   cargo run --release -- backtest model_options --config config/model_options.toml ...
 # A backtest trains nothing: train the retrain times of its span first. A
 # live run reads the options IB lists and streams their trades from LSE.
 # Every field is described in `src/strategy/README.md`; option series in
 # `src/option_series/README.md`.
 
-# Defaults to MODEL_OPTION_FLOW-001 when left out. The strategy id keys the
+# Defaults to MODEL_OPTIONS-001 when left out. The strategy id keys the
 # model's store.
 # [base]
-# strategy_id = "MODEL_OPTION_FLOW-001"
+# strategy_id = "MODEL_OPTIONS-001"
 
 [data]
 # The series read:
-# - IC's gold, the traded instrument, as hourly bars of its mid, which the
-#   target's ATR reads.
+# - GLD on NYSE Arca (via IB), the traded instrument, as hourly LAST bars
+#   built from IB's 1-minute external TRADES bars, which the target's ATR
+#   reads. LAST bars carry no quoted spread in backtests or dataset builds.
 # - The trades of gold's options on GC at their two nearest expiries, across
 #   the monthly OG and the Friday weeklies OG1 to OG4, and of the dated
 #   futures they sit on, which put the underlying's price in the cache for
@@ -26,8 +27,8 @@
 #   listed only in such months, and a series naming a product with no
 #   definition over the run is refused: add it for a span that holds one.
 series = [
-  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-  { data = "trades", option_underlying = "GC.GLBX", products = [
+  { data = "bars", instrument_id = "GLD.ARCX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }, from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } },
+  { data = "trades", option_underlying = "GC.XCEC", products = [
     "OG",
     "OG1",
     "OG2",
@@ -35,12 +36,12 @@ series = [
     "OG4",
   ], expiries = 2 },
 ]
-# In calendar time, as Model EMA's: 14 days hold about 230 of gold's hourly
-# bars across its weekend closure, enough for the target's 14-bar ATR to
-# forget where a replay started, a holiday weekend included, and well over
-# the flow's day. A live start requests 14 days of trades of each option of
-# the set and each future it sits on.
-warmup = "336h"
+# In calendar time, as Model EMA's: 21 days hold 15 weekdays (~240
+# full-session hourly bars on NYSE Arca), enough for the target's 14-bar ATR
+# to forget where a replay started, a holiday weekend included, and well
+# over the flow's day. A live start requests 21 days of trades of each
+# option of the set and each future it sits on.
+warmup = "504h"
 
 # The option flow, the model's one feature: over the last day of option
 # trades, each one's premium (its price times its size times the option's
@@ -51,7 +52,7 @@ warmup = "336h"
 window = "24h"
 
 [trade]
-instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+instruments = [{ instrument_id = "GLD.ARCX" }]
 risk = "0.5%"
 
 [model]
@@ -60,7 +61,7 @@ target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = 
 # LSE stores CME options' trades from mid-2025 only, so the models are
 # retrained weekly on the last 120 days, calibrated out of fold over them.
 retrain = "168h"
-dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+dataset = { commission = { per_quantity = "0.005 USD" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }

@@ -8,7 +8,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use helix_trader::{
+use barents::{
     model::{
         decide::{self, DecisionRule, FeatureRow},
         features::FeatureSet,

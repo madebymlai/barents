@@ -12,7 +12,7 @@ feature-depth = 1
 unused-ignored-advisory = "deny"
 ignore = [
   # Unmaintained, transitive through Nautilus' persistence stack (Arrow,
-  # DataFusion, object_store), which none of helix's own code chooses; an
+  # DataFusion, object_store), which none of barents' own code chooses; an
   # unused ignore fails the check once they move off them
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, transitive via Arrow and DataFusion" },
   { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, transitive via arrow-array and datafusion-functions" },
@@ -49,13 +49,13 @@ expression = "MIT"
 license-files = [{ path = "LICENSE", hash = 0x526ab6d5 }]
 
 [licenses.private]
-# helix's own crates are not published
+# barents' own crates are not published
 ignore = true
 registries = []
 
 [bans]
 multiple-versions = "deny"
-# helix's versionless dependencies are the rev-pinned Nautilus crates and
+# barents' versionless dependencies are the rev-pinned Nautilus crates and
 # its own path crates
 wildcards = "allow"
 highlight = "all"
@@ -64,7 +64,7 @@ external-default-features = "allow"
 allow = []
 deny = []
 skip = [
-  # helix's own dependencies beside Nautilus': perpetual pulls sysinfo 0.38,
+  # barents' own dependencies beside Nautilus': perpetual pulls sysinfo 0.38,
   # lightgbm3's bindgen prettyplease 0.3
   { crate = "sysinfo:<0.40" },
   { crate = "prettyplease:<0.3" },

@@ -4,9 +4,9 @@
 //! `LseInstrument`):
 //! - An `LSEDGE` series: trades (tick slices) and bars (candles, 1 second to 4 hours, stamped at
 //!   their close), by symbol, with the LSE key.
-//! - A `GLBX` contract: trades, quotes (Level 1), book depth (Level 2) and book deltas (Level 3),
-//!   by its listing's number, looked up once in LSE's catalogue (see `http::listing`), with the CME
-//!   key.
+//! - A CME Group contract: trades, quotes (Level 1), book depth (Level 2) and book deltas (Level
+//!   3), by its listing's number, looked up once in LSE's catalogue (see `http::listing`), with the
+//!   CME key.
 //! - An `XNAS` stock: Levels 1 to 3 alike, by ticker, with the Nasdaq key.
 //! - An `OPRA` contract: trades and bars, as for an `LSEDGE` series, by OSI symbol, with the LSE
 //!   key.
@@ -16,9 +16,10 @@
 //! spread and no sizes, as its socket streams them. An index's trades are refused, because it has
 //! none.
 //!
-//! Each export is asked for one UTC day, except a book or orders, which are asked for one UTC hour.
-//! Downloads run one at a time on each key. If LSE refuses an export as too wide, it is asked again
-//! in halves (see `http::export`).
+//! A request's window is one export, but for a book or orders, asked one UTC hour an export, and for
+//! the day before the current one and the current day, asked a UTC day an export. Downloads run one
+//! at a time on each key. If LSE refuses an export as too wide, it is asked again in halves (see
+//! `http::export`).
 //!
 //! Custom data is the rows of LSE's reference collections (`LseRow`), with the LSE key: macro
 //! releases and yields, and an instrument's splits and dividends. The data type's metadata names
@@ -30,7 +31,7 @@
 //! - The quotes of the config's `LSEDGE` series, on their sockets.
 //! - The trades of the config's `OPRA` contracts, through one subscription to each underlying's
 //!   chain on data-ws.
-//! - Levels 1 to 3 of the config's `GLBX` contracts and `XNAS` stocks, with one connection per
+//! - Levels 1 to 3 of the config's CME Group contracts and `XNAS` stocks, with one connection per
 //!   level (see `streams` and `exchange`). They use LSE's CME stream with the CME key, and its
 //!   Nasdaq stream with the Nasdaq key.
 //!
@@ -458,6 +459,7 @@ impl DataClient for LseDataClient {
     // Begins shutting down the tasks, which `disconnect` or the next `connect` finishes
     fn stop(&mut self) -> anyhow::Result<()> {
         log::debug!("Stopping {}", self.client_id);
+        self.connected = false;
         self.tasks.begin_shutdown();
         self.streams.begin_shutdown();
         Ok(())
@@ -471,9 +473,12 @@ impl DataClient for LseDataClient {
         self.stop()
     }
 
-    /// Returns whether the client is connected and its tasks are not shut down.
+    /// Returns whether the client is connected and its tasks and streams are ready.
     fn is_connected(&self) -> bool {
-        self.connected && self.tasks.is_open()
+        self.connected
+            && self.tasks.is_open()
+            && !self.data_sender.is_closed()
+            && self.streams.is_ready()
     }
 
     fn is_disconnected(&self) -> bool {
@@ -494,8 +499,32 @@ impl DataClient for LseDataClient {
         if self.is_connected() {
             return Ok(());
         }
+        anyhow::ensure!(
+            !self.data_sender.is_closed(),
+            "{} data event receiver is closed",
+            self.client_id
+        );
 
-        if !self.tasks.is_open() {
+        if self.connected && self.tasks.is_open() && self.streams.is_recovering() {
+            if let Err(e) = self
+                .streams
+                .wait_until_ready(crate::websocket::client::AUTH_TIMEOUT)
+                .await
+            {
+                log::error!("{} not connected: {e:#}", self.client_id);
+                return Err(e);
+            }
+
+            if !self.is_connected() {
+                let e = anyhow::anyhow!("{} lost readiness while recovering", self.client_id);
+                log::error!("{} not connected: {e:#}", self.client_id);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        self.connected = false;
+
+        if !self.tasks.is_open() || self.streams.has_resources() {
             self.teardown().await?;
             self.tasks.start_generation().map_err(|e| {
                 anyhow::anyhow!("reopening the {} request tasks: {e}", self.client_id)
@@ -503,6 +532,18 @@ impl DataClient for LseDataClient {
         }
 
         if let Err(e) = self.streams.open().await {
+            log::error!("{} not connected: {e:#}", self.client_id);
+            return Err(e);
+        }
+
+        if !self.tasks.is_open() || self.data_sender.is_closed() || !self.streams.is_ready() {
+            if let Err(cleanup) = self.teardown().await {
+                log::warn!(
+                    "{} cleanup after failed connect: {cleanup:#}",
+                    self.client_id
+                );
+            }
+            let e = anyhow::anyhow!("{} lost readiness during connect", self.client_id);
             log::error!("{} not connected: {e:#}", self.client_id);
             return Err(e);
         }
@@ -523,8 +564,8 @@ impl DataClient for LseDataClient {
     /// Each quote uses the precision of the instrument's definition in the cache. The stream opens
     /// with the latest quote.
     ///
-    /// An `LSEDGE` series' quote has a bid and ask with no sizes. A `GLBX` contract's or an `XNAS`
-    /// stock's quote has LSE's sizes.
+    /// An `LSEDGE` series' quote has a bid and ask with no sizes. A CME Group contract's or an
+    /// `XNAS` stock's quote has LSE's sizes.
     ///
     /// # Errors
     ///
@@ -547,9 +588,9 @@ impl DataClient for LseDataClient {
         })
     }
 
-    /// Streams the trades of each instrument (see `LseStreams`): a `GLBX` contract's and an `XNAS`
-    /// stock's with the aggressor side of LSE's record, an `OPRA` contract's with none, as LSE's
-    /// ticks give none.
+    /// Streams the trades of each instrument (see `LseStreams`): a CME Group contract's and an
+    /// `XNAS` stock's with the aggressor side of LSE's record, an `OPRA` contract's with none, as
+    /// LSE's ticks give none.
     ///
     /// Each trade uses the precision of the instrument's definition in the cache. An `OPRA`
     /// contract's trades come through one subscription to its underlying's chain, which covers
@@ -571,8 +612,8 @@ impl DataClient for LseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if an instrument is neither a `GLBX` nor an `OPRA` contract nor an `XNAS`
-    /// stock, or is not streamed by the client.
+    /// Returns an error if an instrument is neither a CME Group nor an `OPRA` contract nor an
+    /// `XNAS` stock, or is not streamed by the client.
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
             self.streams.unsubscribe_trades(id)
@@ -592,8 +633,8 @@ impl DataClient for LseDataClient {
     /// Returns an error if:
     /// - The depth asked is not ten, the levels LSE streams, just as Nautilus' Databento client
     ///   serves MBP-10 alone.
-    /// - An instrument is neither a `GLBX` contract nor an `XNAS` stock, or is not streamed by the
-    ///   client or not defined in the cache.
+    /// - An instrument is neither a CME Group contract nor an `XNAS` stock, or is not streamed by
+    ///   the client or not defined in the cache.
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
         if let Some(depth) = cmd.depth.filter(|depth| depth.get() != DEPTH10_LEN) {
             anyhow::bail!(
@@ -615,7 +656,7 @@ impl DataClient for LseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if an instrument is neither a `GLBX` contract nor an `XNAS` stock, or is
+    /// Returns an error if an instrument is neither a CME Group contract nor an `XNAS` stock, or is
     /// not subscribed.
     fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
@@ -635,7 +676,7 @@ impl DataClient for LseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if an instrument is neither a `GLBX` contract nor an `XNAS` stock, or is
+    /// Returns an error if an instrument is neither a CME Group contract nor an `XNAS` stock, or is
     /// not streamed by the client or not defined in the cache.
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
@@ -647,7 +688,7 @@ impl DataClient for LseDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if an instrument is neither a `GLBX` contract nor an `XNAS` stock, or is
+    /// Returns an error if an instrument is neither a CME Group contract nor an `XNAS` stock, or is
     /// not subscribed.
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
@@ -679,9 +720,9 @@ impl DataClient for LseDataClient {
     /// if given (see `answer_rows`).
     ///
     /// An `LSEDGE` series' or `OPRA` contract's trades are its tick slices, with no aggressor side
-    /// because LSE records none there. A `GLBX` contract's or option's and an `XNAS` stock's carry
-    /// the side LSE's trades export records (`parse_trades`). A request for an index fails before
-    /// LSE is asked, naming the index.
+    /// because LSE records none there. A CME Group contract's or option's and an `XNAS` stock's
+    /// carry the side LSE's trades export records (`parse_trades`). A request for an index fails
+    /// before LSE is asked, naming the index.
     ///
     /// # Errors
     ///
@@ -1243,7 +1284,7 @@ mod tests {
     /// The client streams the instrument. It holds every key but its product's, and the environment
     /// holds none.
     #[rstest]
-    #[case::a_glbx_contract(
+    #[case::a_cme_group_contract(
         crate::testing::GCZ26,
         LseDataClientConfig::builder()
             .api_key(SecretString::from(API_KEY))

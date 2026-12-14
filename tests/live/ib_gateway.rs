@@ -21,7 +21,7 @@
 //! NAUTILUS_IB_RUN=1 NAUTILUS_IB_LIVE_ORDERS=1 cargo test --test live ib_gateway::net_liquidation -- --nocapture
 //! ```
 //!
-//! The test deletes the live node's Redis records (trader `HELIXTEST-043`) once the node has
+//! The test deletes the live node's Redis records (trader `BARENTSTEST-043`) once the node has
 //! stopped cleanly. The gateway container is left running for the next run. Client ids 40 to 45, 48
 //! and 49 are separate from `fill-catalog`'s 10 and `live`'s 1.
 
@@ -34,8 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{Args, FromArgMatches};
-use helix_trader::{
+use barents::{
     live::Live,
     option_series::{self, OptionProduct, OptionSeries, set_at},
     strategy::{
@@ -47,6 +46,7 @@ use helix_trader::{
         ib::{IbAccount, IbHistory},
     },
 };
+use clap::{Args, FromArgMatches};
 use ibapi::{
     Client,
     accounts::{
@@ -135,12 +135,12 @@ async fn history_starts_or_reuses_the_paper_gateway_and_a_second_connection_reus
     assert_eq!(second.instruments(&[sxr8()]).await.unwrap().len(), 1);
 }
 
-/// The options of gold's GC under GLBX, OG and its Friday weeklies, at their two nearest expiries,
-/// as `config/model_option_flow.toml` reads them.
+/// The options of gold's GC under XCEC, OG and its Friday weeklies, at their two nearest expiries,
+/// as `config/model_options.toml` reads them.
 fn gold_options() -> OptionSeries {
     OptionSeries::new(
         NautilusDataType::TradeTick,
-        InstrumentId::from("GC.GLBX"),
+        InstrumentId::from("GC.XCEC"),
         ["OG", "OG1", "OG2", "OG3", "OG4"]
             .map(|product| OptionProduct::new(product).unwrap())
             .to_vec(),
@@ -191,17 +191,17 @@ impl DataActor for Definitions {
     }
 }
 
-/// Nautilus' IB data client answers a GLBX option series' definitions request (`venues::
+/// Nautilus' IB data client answers an XCEC option series' definitions request (`venues::
 /// option_definitions`, the params of its `request_instruments`) with the series' contracts under
-/// the venue helix names them (`venues::ib::option_venues`): each under GLBX in Nautilus'
+/// their exchange's MIC (`convert_exchange_to_mic_venue`): each under XCEC in Nautilus'
 /// two-digit form, on a dated GC future that the answer defines too, so that the set holds the two
 /// nearest expiries and every future it reads is in the cache before it is warmed or subscribed.
 /// A weekly IB lists no contract of now, as OG4 in a month whose fourth Friday has passed, is
 /// passed over.
 #[tokio::test(flavor = "multi_thread")]
-async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx() {
+async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_xcec() {
     if !opted_in(
-        "ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx",
+        "ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_xcec",
     ) {
         return;
     }
@@ -221,6 +221,7 @@ async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_fu
         instrument_provider: InteractiveBrokersInstrumentProviderConfig {
             symbol_to_mic_venue: venues::ib::option_venues(std::slice::from_ref(&series), &[])
                 .unwrap(),
+            convert_exchange_to_mic_venue: true,
             ..Default::default()
         },
         ..Default::default()
@@ -289,7 +290,7 @@ async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_fu
     assert_eq!(expiries.len(), 2, "{expiries:?}");
     assert!(set.members().len() > 100, "{} members", set.members().len());
     for member in set.members() {
-        assert_eq!(member.venue.as_str(), "GLBX", "{member}");
+        assert_eq!(member.venue.as_str(), "XCEC", "{member}");
     }
     let futures: Vec<InstrumentId> = answered
         .iter()
@@ -449,7 +450,7 @@ async fn live_runs_on_the_paper_gateway_and_stops_cleanly_on_sigint() {
 
     let staging = tempfile::tempdir().unwrap();
     let live = Live {
-        trader_id: TraderId::from("HELIXTEST-043"),
+        trader_id: TraderId::from("BARENTSTEST-043"),
         venues: crate::venues(&["--account", &account.to_string(), "--client-id", "43"]),
         logging: LoggerConfig::default(),
         catalog: catalog.path().to_path_buf(),
@@ -475,7 +476,7 @@ async fn live_runs_on_the_paper_gateway_and_stops_cleanly_on_sigint() {
     let interrupted = interrupt.is_finished();
     interrupt.abort();
 
-    common::cache::delete_trader("HELIXTEST-043").await;
+    common::cache::delete_trader("BARENTSTEST-043").await;
     ran.expect("the node stops within a minute of SIGINT")
         .unwrap();
     assert!(interrupted, "the node stopped before SIGINT");

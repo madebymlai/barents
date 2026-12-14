@@ -1,11 +1,11 @@
-//! Tests a commission rate on the EMA's time exit (backtest_ema_time_exit.rs). Each fill is charged
+//! Tests a commission rate on the EMA's time exit (`backtest_ema_time_exit.rs`). Each fill is charged
 //! the rate on its value, and the report shows the costs.
 //!
 //! The run buys 10 at 620.65 and sells at 624.85, so the fills are worth 6,206.50 and 6,248.50 EUR.
 //! Without commission the balance ends at 10042.00 EUR. Half spread 0.05 EUR on 20 shares is 1.00
 //! EUR.
 
-use helix_trader::backtest::{Commission, report};
+use barents::backtest::{Commission, report};
 use rstest::rstest;
 use rust_decimal::Decimal;
 

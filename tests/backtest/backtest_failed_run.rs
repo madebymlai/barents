@@ -3,7 +3,7 @@
 //! (`concepts/architecture.md`, "Processes and threads"). Disposing clears the thread's message
 //! bus.
 
-use helix_trader::backtest::Backtest;
+use barents::backtest::Backtest;
 use nautilus_common::{actor::DataActor, msgbus::get_message_bus};
 use nautilus_model::identifiers::StrategyId;
 use nautilus_trading::{

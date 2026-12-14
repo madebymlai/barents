@@ -1,6 +1,6 @@
 //! Tests the data client's exchange data through its factory.
 //!
-//! The tests cover `GLBX` contracts and `XNAS` stocks on the mock CME and Nasdaq streams, at
+//! The tests cover CME Group contracts and `XNAS` stocks on the mock CME and Nasdaq streams, at
 //! Levels 1 to 3.
 //!
 //! LSE's documented sessions:
@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 type Events = tokio::sync::mpsc::UnboundedReceiver<DataEvent>;
 
-const GCG27: &str = "GCG27.GLBX";
+const GCG27: &str = "GCG27.XCEC";
 
 fn gcg27() -> InstrumentAny {
     let InstrumentAny::FuturesContract(mut contract) = gcz26() else {
@@ -228,7 +228,7 @@ fn made_at_nought(data: Data) -> Data {
 }
 
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_ESZ6)]),
     MockExchangeStream::cme(|_, _| held(dbn_frames(CME_ESZ6_DOCUMENTED), 4)),
     esz26_on_cme,
@@ -579,7 +579,7 @@ fn gold_options_on_cme(lse: &MockLse, stream: &MockExchangeStream) -> LseDataCli
         .base_url_http(lse.url().to_string())
         .base_url_ws_cme(stream.url().to_string())
         .cme_calls_per_minute(NonZeroU32::new(6000).unwrap())
-        .option_underlyings(ids(&["GC.GLBX"]))
+        .option_underlyings(ids(&["GC.XCEC"]))
         .build()
 }
 
@@ -664,7 +664,7 @@ fn ogf27_3500s() -> Vec<InstrumentAny> {
     ]
 }
 
-const OGF27_C3500: &str = "OGF27 C3500.GLBX";
+const OGF27_C3500: &str = "OGF27 C3500.XCEC";
 
 /// The symbols each subscription of the stream named.
 fn subscribed_symbols(stream: &MockExchangeStream) -> Vec<Value> {
@@ -742,7 +742,7 @@ async fn an_option_lse_lists_after_a_lookup_missed_it_streams_and_its_drop_ends_
         Reply::json(PAIRS_CME_OPTIONS_GCG7),
     ]);
     let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
-    let late = "OG3Z26 P3700.GLBX";
+    let late = "OG3Z26 P3700.XCEC";
     let instruments = vec![
         option_on_gcg27(late, "OG3Z6 P3700", OptionKind::Put, "2026-12-18T18:30:00Z"),
         option_on_gcg27(
@@ -870,7 +870,7 @@ fn the_options_of_an_underlying_on_cme_need_the_cme_key_from_the_client_s_creati
     replace_data_event_sender(tx);
     let config = LseDataClientConfig::builder()
         .api_key(SecretString::from("lse-test-key-0123456789"))
-        .option_underlyings(ids(&["GC.GLBX"]))
+        .option_underlyings(ids(&["GC.XCEC"]))
         .build();
     let factory = LseDataClientFactory::new();
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -886,7 +886,7 @@ fn the_options_of_an_underlying_on_cme_need_the_cme_key_from_the_client_s_creati
 
     let err = format!("{e:#}");
     assert!(
-        err.contains("GC.GLBX") && err.contains("LSE_CME_API_KEY"),
+        err.contains("GC.XCEC") && err.contains("LSE_CME_API_KEY"),
         "{err}"
     );
 }
@@ -899,11 +899,11 @@ async fn a_delisted_contract_is_refused_for_streaming_naming_it() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_ESZ6)]);
     let stream = MockExchangeStream::cme(|_, _| sent(dbn_frames(CME_ESZ6_DOCUMENTED)));
 
-    let (_client, connected, _) = streaming(&lse, &stream, &["ESZ16.GLBX"], vec![]).await;
+    let (_client, connected, _) = streaming(&lse, &stream, &["ESZ16.XCME"], vec![]).await;
 
     let err = format!("{:#}", connected.unwrap_err());
     assert!(
-        err.contains("ESZ16.GLBX") && err.contains("delisted 2016-12-16"),
+        err.contains("ESZ16.XCME") && err.contains("delisted 2016-12-16"),
         "{err}"
     );
     assert_eq!(stream.received(), []);
@@ -969,7 +969,7 @@ type Level = (Price, Quantity, u32);
 /// Each case gives the opening's tenth bid and ask, then for each depth its sequence, stamp, best
 /// bid, best ask and count of asks.
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_GCZ6)]),
     by_level(|_| sent(dbn_frames(CME_GCZ6_L2_DOCUMENTED)), |_| Vec::new()),
     gcz26_on_cme,
@@ -1121,7 +1121,7 @@ async fn a_level_2_subscription_delivers_the_instrument_s_ten_levels_then_its_de
 }
 
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_GCZ6)]),
     by_level(|_| Vec::new(), |_| sent(dbn_frames(CME_GCZ6_L3_DOCUMENTED))),
     gcz26_on_cme,
@@ -1298,6 +1298,10 @@ async fn a_level_lse_refused_is_asked_again_by_a_later_subscription() {
         .map(|(connection, frame)| (connection, frame["level"].clone()))
         .collect();
     assert_eq!(levels, [(0, json!(1)), (1, json!(2)), (2, json!(2))]);
+    assert!(
+        client.is_connected(),
+        "L2 plan refusal must not mark L1-connected LSE client disconnected"
+    );
 }
 
 /// Nautilus' Databento client serves MBP-10's ten levels alone, and LSE streams ten. The client
@@ -1411,7 +1415,7 @@ async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_fails_the_connect() {
 }
 
 #[tokio::test]
-async fn a_glbx_contract_and_an_xnas_stock_stream_each_on_its_exchange_s_stream() {
+async fn a_cme_group_contract_and_an_xnas_stock_stream_each_on_its_exchange_s_stream() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6)]);
     let cme = MockExchangeStream::cme(|_, _| sent(frames(CME_GCZ6_GCG7)[..4].to_vec()));
     let nasdaq = nvda_by_level();
@@ -1469,4 +1473,218 @@ async fn a_glbx_contract_and_an_xnas_stock_stream_each_on_its_exchange_s_stream(
         looked_up,
         [(Some("cme".to_string()), Some(CME_API_KEY.to_string()))]
     );
+}
+
+#[tokio::test]
+async fn connect_rolls_back_if_exchange_stream_closes_terminally_before_connect_returns() {
+    use std::sync::Arc;
+
+    let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::json(PAIRS_GCZ6)]);
+    let cme = Arc::new(MockExchangeStream::cme(|connection, _| {
+        if connection == 0 {
+            let mut actions = sent(frames(CME_GCZ6_GCG7)[..1].to_vec());
+            actions.push(StreamAction::Hold);
+            actions.push(StreamAction::Close(4001, "key revoked".to_owned()));
+            return actions;
+        }
+        sent(frames(CME_GCZ6_GCG7)[..4].to_vec())
+    }));
+    let cme_peer = Arc::clone(&cme);
+    let nasdaq = MockExchangeStream::nasdaq(move |connection, _| {
+        if connection == 0 {
+            cme_peer.release();
+            cme_peer.wait_closed(1);
+        }
+        sent(dbn_frames(NASDAQ_NVDA_L1_DOCUMENTED)[..4].to_vec())
+    });
+    let config = LseDataClientConfig::builder()
+        .cme_api_key(SecretString::from(CME_API_KEY))
+        .nasdaq_api_key(SecretString::from(NASDAQ_API_KEY))
+        .base_url_http(lse.url().to_string())
+        .base_url_ws_cme(cme.url().to_string())
+        .base_url_ws_nasdaq(nasdaq.url().to_string())
+        .stream_ids(ids(&[GCZ26, NVDA]))
+        .build();
+    let (mut client, connected, _events) = streaming_with(&config, vec![gcz26(), nvda()]).await;
+
+    assert!(
+        connected.is_err(),
+        "connect succeeded after CME stream closed terminally before Nasdaq stream finished"
+    );
+    assert!(client.is_disconnected());
+    assert!(
+        nasdaq.received().iter().any(|(c, _)| *c == 0),
+        "Nasdaq stream was never opened during attempt 1"
+    );
+    nasdaq.wait_closed(1);
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(nasdaq.received().iter().any(|(c, _)| *c == 1));
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_connect_waits_for_recovering_exchange_stream_then_retry_succeeds() {
+    use std::{future::Future, sync::Mutex};
+
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+    let drop_rx = Mutex::new(Some(drop_rx));
+    let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6)]);
+    let stream = MockExchangeStream::cme(move |connection, _| {
+        if connection == 0 {
+            let mut actions = sent(frames(CME_GCZ6_GCG7)[..4].to_vec());
+            actions.push(StreamAction::Hold);
+            actions.push(StreamAction::Close(1012, "feed reset".to_owned()));
+            return actions;
+        }
+
+        if connection == 1
+            && let Some(rx) = drop_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        sent(frames(CME_GCZ6_GCG7)[..4].to_vec())
+    });
+    let (mut client, connected, _events) = streaming(&lse, &stream, &[GCZ26], vec![gcz26()]).await;
+    connected.unwrap();
+    assert!(client.is_connected());
+    client.subscribe_quotes(quotes_of(&[GCZ26])).unwrap();
+
+    // Release connection 0 to close with retryable 1012; connection 1 holds before `hello`
+    stream.release();
+    stream
+        .wait_until(|received| received.iter().any(|(c, _)| *c == 1))
+        .await;
+
+    assert!(
+        client.is_disconnected(),
+        "LSE client reported connected while exchange stream was recovering"
+    );
+
+    tokio::time::pause();
+    let timed_out = client.connect().await;
+    tokio::time::resume();
+    assert!(
+        timed_out.is_err(),
+        "repeated connect succeeded while exchange stream was still recovering"
+    );
+    assert!(client.is_disconnected());
+
+    {
+        let retry = client.connect();
+        tokio::pin!(retry);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            retry.as_mut().poll(&mut cx).is_pending(),
+            "retry did not wait on recovering exchange stream"
+        );
+        drop_tx.send(()).unwrap();
+        retry.await.unwrap();
+    }
+    assert!(client.is_connected());
+    assert!(
+        stream.received().iter().all(|(c, _)| *c <= 1),
+        "retry tore down recovering exchange stream instead of waiting on connection 1"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_rebuilds_after_terminal_exchange_close() {
+    let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::json(PAIRS_GCZ6)]);
+    let stream = MockExchangeStream::cme(|connection, _| {
+        if connection == 0 {
+            let mut actions = sent(frames(CME_GCZ6_GCG7)[..4].to_vec());
+            actions.push(StreamAction::Hold);
+            actions.push(StreamAction::Close(4001, "key revoked".to_owned()));
+            return actions;
+        }
+        sent(frames(CME_GCZ6_GCG7)[..4].to_vec())
+    });
+    let (mut client, connected, _events) = streaming(&lse, &stream, &[GCZ26], vec![gcz26()]).await;
+    connected.unwrap();
+
+    stream.release();
+    wait_until_async(
+        || {
+            let disconnected = client.is_disconnected();
+            async move { disconnected }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(
+        stream.received().iter().any(|(c, _)| *c == 1),
+        "retry did not reopen exchange stream after terminal close"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn replacing_closed_exchange_stream_via_subscribe_stays_disconnected_until_hello() {
+    use std::{future::Future, sync::Mutex};
+
+    let (hello_tx, hello_rx) = std::sync::mpsc::channel::<()>();
+    let hello_rx = Mutex::new(Some(hello_rx));
+    let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6)]);
+    let stream = MockExchangeStream::cme(move |connection, _| {
+        if connection == 0 {
+            let mut actions = sent(frames(CME_GCZ6_GCG7)[..4].to_vec());
+            actions.push(StreamAction::Hold);
+            actions.push(StreamAction::Close(4001, "key revoked".to_owned()));
+            return actions;
+        }
+
+        if connection == 1
+            && let Some(rx) = hello_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        sent(frames(CME_GCZ6_GCG7)[..4].to_vec())
+    });
+    let (mut client, connected, _events) = streaming(&lse, &stream, &[GCZ26], vec![gcz26()]).await;
+    connected.unwrap();
+
+    stream.release();
+    wait_until_async(
+        || {
+            let disconnected = client.is_disconnected();
+            async move { disconnected }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Subscribing replaces the closed Mbp1 client with a new ExchangeStreamClient::start(...)
+    // whose handshake/hello is held; client must stay disconnected until hello arrives.
+    client.subscribe_quotes(quotes_of(&[GCZ26])).unwrap();
+    assert!(
+        client.is_disconnected(),
+        "client reported connected while replacement Mbp1 stream was dialing"
+    );
+    stream
+        .wait_until(|received| received.iter().any(|(c, _)| *c == 1))
+        .await;
+    assert!(
+        client.is_disconnected(),
+        "client reported connected before replacement Mbp1 received hello"
+    );
+
+    {
+        let retry = client.connect();
+        tokio::pin!(retry);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            retry.as_mut().poll(&mut cx).is_pending(),
+            "repeated connect did not wait for replacement Mbp1 hello"
+        );
+        hello_tx.send(()).unwrap();
+        retry.await.unwrap();
+    }
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
 }

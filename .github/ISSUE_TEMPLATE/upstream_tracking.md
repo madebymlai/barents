@@ -1,6 +1,6 @@
 ---
 name: Upstream tracking
-about: A gap in Nautilus that helix works around, and what retires the workaround
+about: A gap in Nautilus that barents works around, and what retires the workaround
 labels: []
 ---
 
@@ -18,18 +18,18 @@ labels: []
 - [ ] I've searched Nautilus' source at the pinned rev and its docs, and it lacks this (below).
 - [ ] The workaround was agreed before it was written.
 - [ ] The workaround is marked `Temporary` and cites `nautilus_trader#N` when Nautilus tracks the
-      gap, else this issue as `helix-trader#N` (`check-workarounds`).
+      gap, else this issue as `barents#N` (`check-workarounds`).
 
 ## Now
 
-<!-- What helix needs, what Nautilus lacks or gets wrong, and where in its source at the pin you
+<!-- What barents needs, what Nautilus lacks or gets wrong, and where in its source at the pin you
      looked (path and function). What the workaround does, where it lives, and what a run reaching
      it gets. How it was reproduced: the pin or commit, and the test or command. -->
 
 ## Blocked upstream
 
 <!-- The Nautilus issue or PR and its state, or "No upstream issue yet" with the fix to ask for:
-     a general Nautilus capability, not helix's workaround.
+     a general Nautilus capability, not barents' workaround.
      For Nautilus issues and PRs, use redirect.github.com links to avoid upstream backlinks:
      [Upstream issue 5546](https://redirect.github.com/nautechsystems/nautilus_trader/issues/5546).
      For a PR, label it `Upstream PR N` and use `/pull/N`. -->

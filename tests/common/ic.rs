@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use helix_trader::{
+use barents::{
     backtest::{Backtest, Commission},
     catalog::fill_catalog,
     strategy::requirements::{CatalogSeries, TickSeries},

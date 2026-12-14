@@ -1,8 +1,8 @@
 //! Command line with one subcommand per process (fill-catalog, backtest, live, train).
 //!
 //! Nautilus runs no two nodes of a process at once. So the retrain of a live node is a process of
-//! its own, and a backtest runs its nodes one after another, disposing each before the next. A
-//! strategy that trades on a model runs through `model::ModelStrategy`.
+//! its own, and a backtest runs its nodes one after another, disposing each before the next. Every
+//! strategy runs through `strategy::Runnable`.
 
 use std::{
     ffi::OsString,
@@ -13,14 +13,13 @@ use std::{
 };
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use helix_trader::{
+use barents::{
     backtest::{self, Backtest, Commission, Latency},
     catalog,
     live::{Live, Recording},
     model::{
-        ModelStrategy, dataset,
-        handle::{Mode, SettledRows},
+        dataset,
+        handle::SettledRows,
         launcher::{Launcher, RetrainActor},
         report::{Meter, Report},
         schedule::Retrain,
@@ -28,11 +27,12 @@ use helix_trader::{
         train::Trained,
     },
     strategy::{
-        Part, PlainStrategy, StandardConfig, StrategyName, Visitor, requirements::DataRequirements,
+        Mode, Part, Runnable, StandardConfig, StrategyName, Visitor, requirements::DataRequirements,
     },
     venues::{self, HistoryVenueArgs, LiveVenueArgs},
 };
-use jiff::Timestamp;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::{
     bridge::init_tracing, init_logging, logger::LoggerConfig, writer::FileWriterConfig,
 };
@@ -52,9 +52,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fills the Nautilus catalog with the strategy's history. OKX supplies the OKX instruments.
-    /// LSE supplies the LSEDGE instruments, and the GLBX, XNAS and OPRA instruments that Databento
-    /// defines. cTrader supplies the IC Markets and Pepperstone instruments. Interactive Brokers
-    /// supplies the others.
+    /// LSE supplies the LSEDGE instruments, and the CME Group, XNAS and OPRA instruments that
+    /// Databento defines. cTrader supplies the IC Markets and Pepperstone instruments. Interactive
+    /// Brokers supplies the others.
     FillCatalog(FillCatalogArgs),
     /// Backtests the strategy over a window of the catalog and prints the results.
     Backtest(Box<BacktestArgs>),
@@ -221,9 +221,9 @@ struct LiveArgs {
     /// The node's trader, whose cache in Redis each run loads. Live processes running at once
     /// each need their own, and on one venue account their own tag, the part after the last
     /// hyphen. Nautilus puts only the tag in client order, order list and
-    /// position ids, so `HELIX-001` and `OTHER-001` collide. Parsed by the checked `FromStr`,
+    /// position ids, so `BARENTS-001` and `OTHER-001` collide. Parsed by the checked `FromStr`,
     /// since clap would otherwise pick `TraderId: From<&str>`, which panics.
-    #[arg(long, default_value = "HELIX-001", value_parser = TraderId::from_str)]
+    #[arg(long, default_value = "BARENTS-001", value_parser = TraderId::from_str)]
     trader_id: TraderId,
     /// The catalog directory. The warmup is read from it first, and a cTrader broker's history is
     /// written back to it. A strategy trading on a model requires it to exist and to hold the
@@ -301,11 +301,7 @@ struct Requirements<'a>(&'a Path);
 impl Visitor for Requirements<'_> {
     type Output = anyhow::Result<DataRequirements>;
 
-    fn plain<S: PlainStrategy>(self) -> Self::Output {
-        Ok(load_config::<S::Params>(self.0)?.data_requirements())
-    }
-
-    fn model<S: ModelStrategy>(self) -> Self::Output {
+    fn visit<S: Runnable>(self) -> Self::Output {
         Ok(load_config::<S::Params>(self.0)?.data_requirements())
     }
 }
@@ -390,86 +386,98 @@ struct Backtesting<'a, B> {
 impl<B: FnOnce(DataRequirements, &[InstrumentId]) -> Backtest> Visitor for Backtesting<'_, B> {
     type Output = anyhow::Result<()>;
 
-    fn plain<S: PlainStrategy>(self) -> Self::Output {
-        let config = load_config::<S::Params>(&self.args.run.config)?;
-        let backtest = (self.backtest)(config.data_requirements(), &config.trade.untraded_pairs());
-        backtest.refuse_accounts(&config.trade)?;
-        let outcome = backtest.run(S::backtest(config)?)?;
-        print!("{}", backtest::report(&outcome));
-        write_trades(self.args, &outcome)
-    }
-
-    fn model<S: ModelStrategy>(self) -> Self::Output {
-        backtest_on_models::<S>(self.args, self.dataset_logging, self.backtest)
+    fn visit<S: Runnable>(self) -> Self::Output {
+        backtest_strategy::<S>(self.args, self.dataset_logging, self.backtest)
     }
 }
 
-/// Runs the backtest of `args` for the model strategy `S` on the models in its store.
+/// Runs the backtest of `args` for `S`.
 ///
-/// Refuses to run, before any replay, if the store holds no model to trade on at the start
-/// (`WalkForward::untrained`). The error names the retrain time there and the `train` that fills
-/// it. Each node is disposed before the next starts, which Nautilus supports.
-fn backtest_on_models<S: ModelStrategy>(
+/// When `S` trades on a model (`StandardConfig::blueprint`), refuses to run before any replay if
+/// the store holds no model to trade on at the start (`WalkForward::untrained`), builds missing
+/// dataset days, and prints the run's costs beside the models' and the out-of-sample scores. Each
+/// node is disposed before the next starts, which Nautilus supports.
+fn backtest_strategy<S: Runnable>(
     args: &BacktestArgs,
     logging: LoggerConfig,
     backtest: impl FnOnce(DataRequirements, &[InstrumentId]) -> Backtest,
 ) -> anyhow::Result<()> {
     let (start, end) = args.run.window()?;
     let config = load_config::<S::Params>(&args.run.config)?;
-    let backtest = backtest(config.data_requirements(), &config.trade.untraded_pairs());
+    let requirements = config.data_requirements();
+    let warmup = requirements.warmup;
+    let backtest = backtest(requirements, &config.trade.untraded_pairs());
     backtest.refuse_accounts(&config.trade)?;
-    let (catalog, models) = (&args.run.catalog, &args.models);
-    let run = DatasetRun {
-        catalog: catalog.clone(),
-        logging,
-    };
-    run.refuse_balance::<S>(&config)?;
-    let walk = S::walk_forward(&config, catalog, models)?;
-    if let Some(at) = walk.untrained(start, end)? {
-        let train = format!(
-            "helix-trader train {} --config {} --catalog {} --models {}",
-            strategy_name(args.run.strategy),
-            args.run.config.display(),
-            catalog.display(),
-            models.display()
-        );
-        let span = match config.model().retrain {
-            Retrain::Every(_) => format!(", or over its span, `{train} --from {start} --to {end}`"),
-            Retrain::Never => String::new(),
+    let model_run = if let Some(blueprint) = config.blueprint()? {
+        let (catalog, models) = (&args.run.catalog, &args.models);
+        let run = DatasetRun {
+            catalog: catalog.clone(),
+            logging,
         };
-        anyhow::bail!(
-            "the store {} holds no model to trade on at the backtest's start {start}, and a \
-             backtest trains none: train at its retrain time {at} first, `{train} --at {at}`{span}",
-            models.display()
-        );
-    }
-    let dataset = S::dataset(&config, catalog)?;
-    let (first, last) = dataset::days(start, end);
-    let built = dataset.build(first, last, |from, to| run.replay::<S>(&config, from, to))?;
-    if let (Some(from), Some(to)) = (built.first(), built.last()) {
-        println!("built {} days of the dataset, {from} to {to}", built.len());
-    }
-    let mode = Mode::Backtest {
-        models: models.clone(),
-    };
-    let trained_at = config.model().dataset;
-    let outcome = backtest.run(S::new(config, mode)?)?;
-    print!("{}", backtest::report(&outcome));
-    let (commission, balance) = (args.commission.commission(), args.balance);
-    match args.latency {
-        None => {
-            println!(
-                "Run at: commission {commission}, balance {balance} (--commission, --balance)"
+        run.refuse_balance(&config)?;
+        let walk = blueprint.walk_forward(catalog, models)?;
+        if let Some(at) = walk.untrained(start, end)? {
+            let train = format!(
+                "barents train {} --config {} --catalog {} --models {}",
+                strategy_name(args.run.strategy),
+                args.run.config.display(),
+                catalog.display(),
+                models.display()
+            );
+            let span = match config.model().retrain {
+                Retrain::Every(_) => {
+                    format!(", or over its span, `{train} --from {start} --to {end}`")
+                }
+                Retrain::Never => String::new(),
+            };
+            anyhow::bail!(
+                "the store {} holds no model to trade on at the backtest's start {start}, and a \
+                 backtest trains none: train at its retrain time {at} first, `{train} --at \
+                 {at}`{span}",
+                models.display()
             );
         }
-        Some(latency) => println!(
-            "Run at: commission {commission}, balance {balance}, latency {latency} (--commission, \
-             --balance, --latency)"
-        ),
+        let dataset = blueprint.dataset(catalog)?;
+        let dataset_warmup = dataset.warmup();
+        let (first, last) = dataset::days(start, end);
+        let built = dataset.build(first, last, |from, to| {
+            run.replay::<S>(&config, dataset_warmup, from, to)
+        })?;
+
+        if let (Some(from), Some(to)) = (built.first(), built.last()) {
+            println!("built {} days of the dataset, {from} to {to}", built.len());
+        }
+        Some((walk, config.model().dataset))
+    } else {
+        None
+    };
+    let mode = Mode::Backtest {
+        models: args.models.clone(),
+        deciding_from: start,
+    };
+    let outcome = backtest.run_after_warmup(S::new(config, mode)?, warmup)?;
+    print!("{}", backtest::report(&outcome));
+
+    if let Some((_, trained_at)) = &model_run {
+        let (commission, balance) = (args.commission.commission(), args.balance);
+        match args.latency {
+            None => {
+                println!(
+                    "Run at: commission {commission}, balance {balance} (--commission, --balance)"
+                );
+            }
+            Some(latency) => println!(
+                "Run at: commission {commission}, balance {balance}, latency {latency} \
+                 (--commission, --balance, --latency)"
+            ),
+        }
+        println!("Models trained at: {trained_at} ([model] dataset)");
     }
-    println!("Models trained at: {trained_at} ([model] dataset)");
     write_trades(args, &outcome)?;
-    print!("{}", walk.scores(start, end)?);
+
+    if let Some((walk, _)) = model_run {
+        print!("{}", walk.scores(start, end)?);
+    }
     Ok(())
 }
 
@@ -511,61 +519,55 @@ struct Running<'a> {
 impl<'a> Visitor for Running<'a> {
     type Output = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 
-    fn plain<S: PlainStrategy>(self) -> Self::Output {
-        Box::pin(async move {
-            let config = load_config::<S::Params>(&self.args.config)?;
-            let requirements = config.data_requirements();
-            let strategy = S::live(config)?;
-            self.live
-                .run(&requirements, &strategy.warmup(), strategy, None)
-                .await
-        })
-    }
-
-    fn model<S: ModelStrategy>(self) -> Self::Output {
-        Box::pin(live_on_models::<S>(self.args, self.live))
+    fn visit<S: Runnable>(self) -> Self::Output {
+        Box::pin(live_strategy::<S>(self.args, self.live))
     }
 }
 
-/// Runs the model strategy `S` of `args` on `live` beside its retrain actor (`RetrainActor`).
+/// Runs `S` of `args` on `live`, attaching its retrain actor (`RetrainActor`) when it trades on a
+/// model (`StandardConfig::blueprint`).
 ///
 /// Each retrain is a child process (`LiveArgs::train_args`).
 ///
-/// Before any node is built, it refuses:
+/// For a strategy trading on a model, before any node is built, it refuses:
 /// - A catalog without the traded instruments or the pairs of `[trade] conversions`.
 /// - A dataset balance that the pairs do not reach.
 ///
 /// It warns when the store holds no model to trade on yet (`ModelStore::trades_by`).
-async fn live_on_models<S: ModelStrategy>(args: &LiveArgs, live: &Live) -> anyhow::Result<()> {
+async fn live_strategy<S: Runnable>(args: &LiveArgs, live: &Live) -> anyhow::Result<()> {
     let config = load_config::<S::Params>(&args.config)?;
-    let program = std::env::current_exe().context("finding this binary to retrain")?;
-    let traded = catalog::instruments(&args.catalog, &config.trade.instrument_ids()).context(
-        "a model strategy runs live only on a --catalog holding the instruments it trades, \
-         which its models and retrains are built from",
-    )?;
-    let pairs = catalog::instruments(&args.catalog, config.trade.conversions.pairs()).context(
-        "a model strategy runs live only on a --catalog holding the pairs of [trade] \
-         conversions, which its retrains convert the dataset balance through",
-    )?;
-    backtest::refuse_balance(config.model().dataset.balance, &traded, &pairs)
-        .context(DATASET_BALANCE)?;
-    let models = S::blueprint(&config)?.model_store(&args.models)?;
-    if !models.trades_by(Timestamp::from(get_atomic_clock_realtime().get_time_ns()))? {
-        eprintln!(
-            "warning: no model to trade on yet in {}: the strategy makes no trade until one is \
-             published there, by `train` or by a retrain",
-            models.directory().display()
-        );
-    }
     let requirements = config.data_requirements();
-    let retraining = RetrainActor::new(
-        config.strategy_id(),
-        config.model().retrain,
-        args.catalog.clone(),
-        requirements.clone(),
-        models,
-        Launcher::process(program, args.train_args()),
-    );
+    let retraining = if let Some(blueprint) = config.blueprint()? {
+        let program = std::env::current_exe().context("finding this binary to retrain")?;
+        let traded = catalog::instruments(&args.catalog, &config.trade.instrument_ids()).context(
+            "a model strategy runs live only on a --catalog holding the instruments it trades, \
+             which its models and retrains are built from",
+        )?;
+        let pairs = catalog::instruments(&args.catalog, config.trade.conversions.pairs()).context(
+            "a model strategy runs live only on a --catalog holding the pairs of [trade] \
+             conversions, which its retrains convert the dataset balance through",
+        )?;
+        backtest::refuse_balance(config.model().dataset.balance, &traded, &pairs)
+            .context(DATASET_BALANCE)?;
+        let models = blueprint.model_store(&args.models)?;
+        if !models.trades_by(Timestamp::from(get_atomic_clock_realtime().get_time_ns()))? {
+            eprintln!(
+                "warning: no model to trade on yet in {}: the strategy makes no trade until one \
+                 is published there, by `train` or by a retrain",
+                models.directory().display()
+            );
+        }
+        RetrainActor::new(
+            config.strategy_id(),
+            config.model().retrain,
+            args.catalog.clone(),
+            requirements.clone(),
+            models,
+            Launcher::process(program, args.train_args()),
+        )
+    } else {
+        None
+    };
     let mode = Mode::Live {
         models: args.models.clone(),
         limits: venues::stream_limits(&requirements).await?,
@@ -601,10 +603,7 @@ impl DatasetRun {
     /// - A traded instrument or a pair is not in the catalog.
     /// - The pairs do not reach the P&L currency of a traded instrument from the balance
     ///   currency.
-    fn refuse_balance<S: ModelStrategy>(
-        &self,
-        config: &StandardConfig<S::Params>,
-    ) -> anyhow::Result<()> {
+    fn refuse_balance<P: Part>(&self, config: &StandardConfig<P>) -> anyhow::Result<()> {
         let traded = catalog::instruments(&self.catalog, &config.trade.instrument_ids())
             .context("reading the instruments traded")?;
         let pairs = catalog::instruments(&self.catalog, config.trade.conversions.pairs())
@@ -613,24 +612,30 @@ impl DatasetRun {
             .context(DATASET_BALANCE)
     }
 
-    /// Returns the rows that the model strategy `S` of `config` settles over `[start, end]`.
+    /// Returns the rows that the model strategy `S` of `config` settles over `[start, end]`,
+    /// suppressing decisions inside the `warmup` prefix `[start, start + warmup)`.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `start + warmup` overflows.
     /// - The strategy cannot be built.
     /// - The run fails.
     /// - A target's order was denied, or a side's reference size rounds to none
     ///   (`SettledRows::take`).
-    fn replay<S: ModelStrategy>(
+    fn replay<S: Runnable>(
         &self,
         config: &StandardConfig<S::Params>,
+        warmup: SignedDuration,
         start: Timestamp,
         end: Timestamp,
     ) -> anyhow::Result<Vec<TargetRow>> {
         let requirements = config.data_requirements();
         let rows = SettledRows::default();
-        let mode = Mode::Dataset { rows: rows.clone() };
+        let mode = Mode::Dataset {
+            rows: rows.clone(),
+            deciding_from: start.checked_add(warmup)?,
+        };
         let venue = config.model().dataset;
         let backtest = Backtest {
             catalog: self.catalog.clone(),
@@ -667,23 +672,23 @@ fn reported(mut meter: Meter, at: Timestamp, trained: &Trained) -> anyhow::Resul
     Ok(())
 }
 
-/// Prints the report of each of `trains` as it comes. A failed train does not stop the next.
+/// Prints the report of each train `run` emits as it comes. A failed train does not stop the next.
 ///
 /// # Errors
 ///
-/// Returns an error if a train failed.
+/// Returns an error if `run` fails or any train failed.
 fn reported_over(
     mut meter: Meter,
-    trains: impl Iterator<Item = (Timestamp, Trained)>,
+    run: impl FnOnce(&mut dyn FnMut(Timestamp, Trained)) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (mut count, mut failed) = (0, vec![]);
-    for (at, trained) in trains {
+    run(&mut |at, trained| {
         count += 1;
         print_report(&mut meter, at, &trained);
         if !trained.succeeded() {
             failed.push(format!("  {at}: {}", trained.outcome));
         }
-    }
+    })?;
     anyhow::ensure!(
         failed.is_empty(),
         "the trains at {} of the span's {count} retrain times failed:\n{}",
@@ -718,38 +723,39 @@ struct Training<'a> {
 impl Visitor for Training<'_> {
     type Output = anyhow::Result<()>;
 
-    fn plain<S: PlainStrategy>(self) -> Self::Output {
-        let name = strategy_name(self.args.strategy);
-        anyhow::bail!("the {name} strategy trades on no model")
-    }
-
-    fn model<S: ModelStrategy>(self) -> Self::Output {
+    fn visit<S: Runnable>(self) -> Self::Output {
         train::<S>(self.args, self.trains, self.run, self.meter)
     }
 }
 
-fn train<S: ModelStrategy>(
+fn train<S: Runnable>(
     args: &TrainArgs,
     trains: Trains,
     run: &DatasetRun,
     meter: Meter,
 ) -> anyhow::Result<()> {
+    let name = strategy_name(args.strategy);
+
+    if !S::Params::TAKES_MODEL {
+        anyhow::bail!("the {name} strategy trades on no model");
+    }
     let config = load_config::<S::Params>(&args.config)?;
-    run.refuse_balance::<S>(&config)?;
-    let training = S::training(&config, &args.catalog, &args.models)?;
-    let replay = |start, end| run.replay::<S>(&config, start, end);
+    let Some(blueprint) = config.blueprint()? else {
+        anyhow::bail!("the {name} strategy trades on no model");
+    };
+    run.refuse_balance(&config)?;
+    let dataset_warmup = blueprint.dataset_warmup();
+    let training = blueprint.training(&args.catalog, &args.models)?;
+    let replay = |start, end| run.replay::<S>(&config, dataset_warmup, start, end);
     match trains {
         Trains::At(at) => reported(meter, at, &training.train_at(at, replay)),
         Trains::Over { from, to } => {
-            let times = training
+            training
                 .retrain_times(from, to)
                 .context("training over --from to --to; train it --at its one time")?;
-            reported_over(
-                meter,
-                times
-                    .into_iter()
-                    .map(|at| (at, training.train_at(at, replay))),
-            )
+            reported_over(meter, |on_trained| {
+                training.train_over(from, to, replay, on_trained)
+            })
         }
     }
 }
@@ -765,14 +771,14 @@ fn strategy_name(strategy: StrategyName) -> String {
 #[cfg(test)]
 mod tests {
 
-    use helix_trader::model::train::{Failure, Outcome};
+    use barents::model::train::{Failure, Outcome};
     use jiff::SignedDuration;
     use rstest::rstest;
 
     use super::*;
 
     fn parse_command(subcommand: &str, args: &[&str]) -> Result<Command, clap::Error> {
-        let argv = ["helix-trader", subcommand]
+        let argv = ["barents", subcommand]
             .into_iter()
             .chain(args.iter().copied());
         Cli::try_parse_from(argv).map(|cli| cli.command)
@@ -909,10 +915,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::by_default(&[], "HELIX-001", "staging", "catalog")]
-    #[case::as_another_trader(&["--trader-id", "HELIX-002"], "HELIX-002", "staging", "catalog")]
-    #[case::staging_elsewhere(&["--staging", "/data/staging"], "HELIX-001", "/data/staging", "catalog")]
-    #[case::on_another_catalog(&["--catalog", "/data/catalog"], "HELIX-001", "staging", "/data/catalog")]
+    #[case::by_default(&[], "BARENTS-001", "staging", "catalog")]
+    #[case::as_another_trader(&["--trader-id", "BARENTS-002"], "BARENTS-002", "staging", "catalog")]
+    #[case::staging_elsewhere(&["--staging", "/data/staging"], "BARENTS-001", "/data/staging", "catalog")]
+    #[case::on_another_catalog(&["--catalog", "/data/catalog"], "BARENTS-001", "staging", "/data/catalog")]
     fn parses_live_with_its_strategy_config_and_catalog(
         #[case] given: &[&str],
         #[case] trader_id: &str,

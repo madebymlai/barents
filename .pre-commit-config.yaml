@@ -136,7 +136,7 @@ repos:
     hooks:
       - id: check-workarounds
         name: check workarounds cite their issue
-        description: A workaround cites the nautilus_trader or helix-trader issue that retires it
+        description: A workaround cites the nautilus_trader or barents issue that retires it
         entry: python3 -B .pre-commit-hooks/check_workarounds.py
         language: system
         types_or: [rust, markdown]
@@ -199,6 +199,13 @@ repos:
         entry: python3 -B .pre-commit-hooks/test_check_release_entries.py
         language: system
         files: ^\.pre-commit-hooks/(test_)?check_release_entries\.py$
+        pass_filenames: false
+
+      - id: test-plan-ci
+        name: test plan-ci
+        entry: bash scripts/test-plan-ci.bash
+        language: system
+        files: ^scripts/(test-)?plan-ci\.bash$
         pass_filenames: false
 
       - id: check-commit-message

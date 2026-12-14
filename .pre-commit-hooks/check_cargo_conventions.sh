@@ -416,7 +416,7 @@ fi
 #                 authors.workspace, license.workspace, description, categories.workspace,
 #                 keywords.workspace, documentation.workspace, repository.workspace, homepage.workspace
 # Optional fields (publish, build, include) can appear after homepage.workspace
-# helix publishes no crate and has no license, so it requires the fields up to
+# barents publishes no crate and has no license, so it requires the fields up to
 # description less authors and license; the others keep Nautilus' order if added
 package_violations=$(rg --files -g "Cargo.toml" --glob "!target/*" . 2> /dev/null | while read -r file; do
   # Skip placeholder manifest

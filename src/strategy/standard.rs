@@ -2,6 +2,7 @@ use std::{
     fmt::{Debug, Display},
     marker::PhantomData,
     num::NonZeroUsize,
+    rc::Rc,
     str::FromStr,
 };
 
@@ -27,7 +28,11 @@ use super::{
     session::Session,
 };
 use crate::{
-    model::config::{ModelConfig, ModelSection},
+    model::{
+        blueprint::ModelBlueprint,
+        config::{ModelConfig, ModelSection},
+        features::FeatureSet,
+    },
     option_series::{OptionProduct, OptionSeries},
     rolls::Transition,
     venues,
@@ -61,10 +66,10 @@ pub trait Part: DeserializeOwned + Debug + Clone {
     /// The indicators the strategy's code reads, features included. `[indicators]` configures no
     /// others.
     const INDICATORS: &'static [&'static dyn Declaration] = &[];
-    /// Whether the strategy trades on a model (`model::ModelStrategy`).
+    /// Whether the strategy trades on a model.
     ///
     /// If so, its TOML has a `[model]`, it trades one instrument and it builds its features
-    /// (`model::ModelPart`).
+    /// (`Part::features`).
     const TAKES_MODEL: bool = false;
     /// Whether the strategy sizes by risk at `[trade] risk` (`StandardConfig::stake`).
     ///
@@ -76,6 +81,20 @@ pub trait Part: DeserializeOwned + Debug + Clone {
     /// It sets the strategy id alone. Nautilus tags orders with the id's tag when `order_id_tag` is
     /// unset (`StrategyCore::new_checked`).
     fn default_base() -> StrategyConfig;
+    /// Builds the features a strategy's model decides on from `config`, or returns `Ok(None)` when
+    /// the strategy trades on no model (`TAKES_MODEL` is false).
+    ///
+    /// Asked only for a config with `INSTRUMENTS` instruments, no repeated series and every
+    /// indicator built. Validation refuses a `Part` with `TAKES_MODEL = true` whose `features`
+    /// returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot build its features from `config`, reporting its own
+    /// errors each under its field.
+    fn features(_config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+        Ok(None)
+    }
     /// Returns the series the strategy reads for `config`, which `[data] series` lists.
     ///
     /// Asked only for a config with `INSTRUMENTS` instruments, no repeated series and every
@@ -116,20 +135,24 @@ impl<P: Part> StandardConfig<P> {
         self.data.validate(&mut errors);
         self.indicators.validate(P::INDICATORS, &mut errors);
         self.trade.validate(P::INSTRUMENTS, &mut errors);
-        self.validate_model(&mut errors);
-        self.validate_series(&mut errors);
+        if self.validate_model(&mut errors) {
+            self.validate_series(&mut errors);
+        }
         P::validate(self, &mut errors);
         errors.into_result()
+    }
+
+    fn can_read(&self) -> bool {
+        self.trade.instruments.len() == P::INSTRUMENTS
+            && self.data.repeats().next().is_none()
+            && self.indicators.builds(P::INDICATORS)
     }
 
     /// Pushes onto `errors` the part's errors in reading the config.
     ///
     /// Otherwise pushes each series listed but not read, and each series read but not listed.
     fn validate_series(&self, errors: &mut ConfigErrorCollector) {
-        if self.trade.instruments.len() != P::INSTRUMENTS
-            || self.data.repeats().next().is_some()
-            || !self.indicators.builds(P::INDICATORS)
-        {
+        if !self.can_read() {
             return;
         }
         let read = match P::reads(self) {
@@ -158,9 +181,13 @@ impl<P: Part> StandardConfig<P> {
         }
     }
 
-    fn validate_model(&self, errors: &mut ConfigErrorCollector) {
+    fn validate_model(&self, errors: &mut ConfigErrorCollector) -> bool {
+        if !P::TAKES_MODEL {
+            return true;
+        }
         let Some(model) = &self.model else {
-            return;
+            errors.push(ConfigError::missing_field("model"));
+            return false;
         };
         errors.check(
             self.base.strategy_id.is_some(),
@@ -175,6 +202,55 @@ impl<P: Part> StandardConfig<P> {
                     .validate(&self.data_requirements()),
             );
         }
+
+        if !self.can_read() {
+            return true;
+        }
+
+        match P::features(self) {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                errors.push(ConfigError::invalid_value(
+                    "model",
+                    "a strategy trading on a model (`Part::TAKES_MODEL`) must build its features in `Part::features`",
+                ));
+                false
+            }
+            Err(e) => {
+                errors.push(e);
+                false
+            }
+        }
+    }
+
+    /// Returns the blueprint for the strategy's model, or `None` if it trades on no model
+    /// (`Part::TAKES_MODEL` is false).
+    ///
+    /// Built from the strategy's id, features (`Part::features`), model config and data
+    /// requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `Part::features` fails or returns `None` when `Part::TAKES_MODEL` is true.
+    /// - `ModelBlueprint::new` fails.
+    pub fn blueprint(&self) -> anyhow::Result<Option<ModelBlueprint>> {
+        if !P::TAKES_MODEL {
+            return Ok(None);
+        }
+        let features = P::features(self)?.ok_or_else(|| {
+            ConfigError::invalid_value(
+                "model",
+                "a strategy trading on a model (`Part::TAKES_MODEL`) must build its features in `Part::features`",
+            )
+        })?;
+        ModelBlueprint::new(
+            self.strategy_id(),
+            features,
+            self.model(),
+            self.data_requirements(),
+        )
+        .map(Some)
     }
 
     /// The strategy's id.
@@ -425,7 +501,7 @@ impl DataConfig {
                     format!(
                         "Nautilus has no custom data type {} registered, so it reads none of \
                          {custom}: it decodes custom data by its type's registered schema, and \
-                         helix registers each type it compiles as it starts",
+                         barents registers each type it compiles as it starts",
                         custom.type_name()
                     ),
                 ));
@@ -1301,16 +1377,16 @@ mod tests {
         assert!(err.contains("`risk`"), "{err}");
     }
 
-    /// GC.GLBX is a root of the roll calendar, so an order to it would go to no contract.
+    /// GC.XCEC is a root of the roll calendar, so an order to it would go to no contract.
     #[rstest]
     fn a_futures_root_traded_is_refused_naming_it() {
         let toml = TOML.replace(
             "{ instrument_id = \"ESM24.CME\" }",
-            "{ instrument_id = \"GC.GLBX\" }",
+            "{ instrument_id = \"GC.XCEC\" }",
         );
         let err = load(&toml).unwrap_err();
         assert_eq!(fields_of(&err), ["trade.instruments[1].instrument_id"]);
-        assert!(err.to_string().contains("GC.GLBX"), "{err}");
+        assert!(err.to_string().contains("GC.XCEC"), "{err}");
     }
 
     #[rstest]
@@ -1319,7 +1395,7 @@ mod tests {
             .replace("\"720h\"", "\"0s\"")
             .replace(
                 "{ instrument_id = \"ESM24.CME\" }",
-                "{ instrument_id = \"GC.GLBX\" }",
+                "{ instrument_id = \"GC.XCEC\" }",
             )
             .replace("\"0.5%\"", "\"0%\"");
         assert_eq!(
@@ -1443,8 +1519,8 @@ mod tests {
 
             [trade]
             instruments = [
-                {{ instrument_id = "GCQ26.GLBX" }},
-                {{ instrument_id = "GCZ26.GLBX" }},
+                {{ instrument_id = "GCQ26.XCEC" }},
+                {{ instrument_id = "GCZ26.XCEC" }},
             ]
             risk = "0.5%"
             "#
@@ -1454,12 +1530,12 @@ mod tests {
     const HOUR_LAST: &str = r#"bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }"#;
     const HOUR_MID: &str = r#"bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" }"#;
 
-    /// Nautilus builds the continuous bars of GC.GLBX, a root, from its contracts' trades, and
+    /// Nautilus builds the continuous bars of GC.XCEC, a root, from its contracts' trades, and
     /// prices their rolls from them. So its LAST bars load. A contract of the root is a plain
     /// instrument, so its bars may be built from quotes.
     #[rstest]
-    #[case::on_a_root_built_from_its_trades("GC.GLBX", HOUR_LAST)]
-    #[case::on_a_contract_built_from_its_quotes("GCZ26.GLBX", HOUR_MID)]
+    #[case::on_a_root_built_from_its_trades("GC.XCEC", HOUR_LAST)]
+    #[case::on_a_contract_built_from_its_quotes("GCZ26.XCEC", HOUR_MID)]
     fn bars_on_a_root_built_from_its_trades_or_on_a_contract_load(
         #[case] instrument_id: &str,
         #[case] bars: &str,
@@ -1468,18 +1544,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::from_its_quotes(HOUR_MID.to_string(), "GC.GLBX-1-HOUR-MID-INTERNAL")]
+    #[case::from_its_quotes(HOUR_MID.to_string(), "GC.XCEC-1-HOUR-MID-INTERNAL")]
     #[case::from_source_bars(
         format!(
             "{HOUR_LAST}, from = {{ step = 1, aggregation = \"MINUTE\", aggregation_source = \"EXTERNAL\" }}"
         ),
-        "GC.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL"
+        "GC.XCEC-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL"
     )]
     fn bars_on_a_root_not_built_from_its_trades_are_refused_naming_them(
         #[case] bars: String,
         #[case] bar_type: &str,
     ) {
-        let err = load(&gold_futures("GC.GLBX", &bars)).unwrap_err();
+        let err = load(&gold_futures("GC.XCEC", &bars)).unwrap_err();
 
         assert_eq!(fields_of(&err), ["data.series[0]"]);
         assert!(err.to_string().contains(bar_type), "{err}");
@@ -1487,10 +1563,10 @@ mod tests {
 
     #[rstest]
     fn the_rules_of_bars_on_a_root_and_of_source_bars_are_reported_with_the_others() {
-        let toml = gold_futures("GC.GLBX", HOUR_MID)
+        let toml = gold_futures("GC.XCEC", HOUR_MID)
             .replace(
                 "price_type = \"MID\" } }]",
-                "price_type = \"MID\" } }, { data = \"bars\", instrument_id = \"GCZ26.GLBX\", \
+                "price_type = \"MID\" } }, { data = \"bars\", instrument_id = \"GCZ26.XCEC\", \
                  bar_spec = { step = 1, aggregation = \"HOUR\", price_type = \"LAST\" }, \
                  from = { step = 1, aggregation = \"MINUTE\", aggregation_source = \"INTERNAL\" } }]",
             )
@@ -1665,7 +1741,7 @@ mod tests {
     fn a_custom_series_with_empty_metadata_is_the_one_with_none() {
         let series = |metadata: &str| {
             toml::from_str::<Series>(&format!(
-                "data = \"Custom:Imbalance\"\nidentifier = \"GCZ26.GLBX\"\n{metadata}"
+                "data = \"Custom:Imbalance\"\nidentifier = \"GCZ26.XCEC\"\n{metadata}"
             ))
             .unwrap()
         };
@@ -1677,7 +1753,7 @@ mod tests {
         };
         assert_eq!(
             custom.data_type(),
-            &DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string()))
+            &DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string()))
         );
         assert_eq!(custom.data_type().metadata(), None);
         assert_eq!(empty, none);
@@ -1853,13 +1929,13 @@ mod tests {
         );
     }
 
-    /// Nautilus' Databento adapter is compiled in, so helix registers its imbalances and
+    /// Nautilus' Databento adapter is compiled in, so barents registers its imbalances and
     /// statistics. No row routes them, so each is the catalog's.
     #[rstest]
     fn databento_s_custom_series_load_as_the_catalog_s() {
         let toml = with_custom(&[
-            r#"{ data = "Custom:DatabentoImbalance", identifier = "GC.GLBX" }"#,
-            r#"{ data = "Custom:DatabentoStatistics", identifier = "GC.GLBX" }"#,
+            r#"{ data = "Custom:DatabentoImbalance", identifier = "GC.XCEC" }"#,
+            r#"{ data = "Custom:DatabentoStatistics", identifier = "GC.XCEC" }"#,
         ]);
 
         let config = load(&toml).unwrap();
@@ -1867,8 +1943,8 @@ mod tests {
         assert_eq!(
             custom_of(&config),
             [
-                DataType::new("DatabentoImbalance", None, Some("GC.GLBX".to_string())),
-                DataType::new("DatabentoStatistics", None, Some("GC.GLBX".to_string())),
+                DataType::new("DatabentoImbalance", None, Some("GC.XCEC".to_string())),
+                DataType::new("DatabentoStatistics", None, Some("GC.XCEC".to_string())),
             ]
         );
     }
@@ -1941,8 +2017,8 @@ mod tests {
     }
 
     const GC_SIGNALS: &str =
-        r#"{ data = "Custom:Signal", identifier = "GC.GLBX", metadata = { window = "5m" } }"#;
-    const GCZ26_SIGNALS: &str = r#"{ data = "Custom:Signal", identifier = "GCZ26.GLBX" }"#;
+        r#"{ data = "Custom:Signal", identifier = "GC.XCEC", metadata = { window = "5m" } }"#;
+    const GCZ26_SIGNALS: &str = r#"{ data = "Custom:Signal", identifier = "GCZ26.XCEC" }"#;
 
     #[rstest]
     #[case::the_root_s_first([GC_SIGNALS, GCZ26_SIGNALS])]
@@ -1965,8 +2041,8 @@ mod tests {
         };
         assert!(
             value.contains("data.series[3]")
-                && value.contains("identifier=GC.GLBX")
-                && value.contains("identifier=GCZ26.GLBX"),
+                && value.contains("identifier=GC.XCEC")
+                && value.contains("identifier=GCZ26.XCEC"),
             "{value}"
         );
     }
@@ -1977,9 +2053,9 @@ mod tests {
      {
         nautilus_serialization::ensure_custom_data_registered::<Signal>();
         let root =
-            r#"{ data = "Custom:Signal", identifier = "GC.GLBX", metadata = { window = "5m" } }"#;
-        let on_it = r#"{ data = "Custom:Signal", identifier = "GCZ26.GLBX", metadata = { window = "5m" } }"#;
-        let unrolled = r#"{ data = "Custom:Signal", identifier = "GCV26.GLBX" }"#;
+            r#"{ data = "Custom:Signal", identifier = "GC.XCEC", metadata = { window = "5m" } }"#;
+        let on_it = r#"{ data = "Custom:Signal", identifier = "GCZ26.XCEC", metadata = { window = "5m" } }"#;
+        let unrolled = r#"{ data = "Custom:Signal", identifier = "GCV26.XCEC" }"#;
 
         load(&with_custom(&[root, on_it, unrolled])).unwrap();
     }
@@ -1992,7 +2068,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::on_a_futures_root("GC.GLBX", &["OG", "OG1"], 2)]
+    #[case::on_a_futures_root("GC.XCEC", &["OG", "OG1"], 2)]
     #[case::on_an_index("SPX.OPRA", &["SPX", "SPXW"], 1)]
     fn an_option_series_loads_into_the_requirements_as_declared(
         #[case] underlying: &str,
@@ -2253,7 +2329,7 @@ mod tests {
         );
     }
 
-    /// IB's account, as helix configures it, has no base currency, so only the sizer converts, at
+    /// IB's account, as barents configures it, has no base currency, so only the sizer converts, at
     /// the pairs' venue.
     #[rstest]
     #[case::of_ib_for_futures_on_cme(converting(r#"["EUR/USD.IDEALPRO"]"#), "EUR/USD.IDEALPRO")]
@@ -2383,7 +2459,9 @@ mod tests {
         use super::*;
         use crate::{
             model::{
+                blueprint::ModelBlueprint,
                 decide::DecisionRule,
+                features::{FeatureSet, testing::last_mid},
                 learner::LearnerConfig,
                 targets::{BracketSpec, Distance, Target},
             },
@@ -2403,6 +2481,13 @@ mod tests {
                     strategy_id: Some(StrategyId::from("MODELED-001")),
                     ..Default::default()
                 }
+            }
+
+            fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                let features = last_mid(config.trade.instruments[0].instrument_id)
+                    .build()
+                    .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
+                Ok(Some(features))
             }
 
             fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
@@ -2600,11 +2685,11 @@ mod tests {
         fn a_futures_root_traded_is_refused_at_load_by_the_trade_rules() {
             let toml = TOML.replace(
                 r#"instruments = [{ instrument_id = "XAUUSD.ICMARKETS""#,
-                r#"instruments = [{ instrument_id = "GC.GLBX""#,
+                r#"instruments = [{ instrument_id = "GC.XCEC""#,
             );
             let err = load(&toml).unwrap_err();
             assert_eq!(fields_of(&err), ["trade.instruments[0].instrument_id"]);
-            assert!(err.to_string().contains("GC.GLBX"), "{err}");
+            assert!(err.to_string().contains("GC.XCEC"), "{err}");
         }
 
         #[rstest]
@@ -2655,6 +2740,77 @@ mod tests {
                     "model.target.limit",
                     "model.target.atr"
                 ]
+            );
+        }
+
+        #[rstest]
+        fn a_non_model_config_has_no_features_and_no_blueprint() {
+            let config = super::load(super::TOML).unwrap();
+
+            assert!(Pairs::features(&config).unwrap().is_none());
+            assert!(config.blueprint().unwrap().is_none());
+        }
+
+        #[rstest]
+        fn a_model_part_returning_no_features_is_refused_at_load_and_validate() {
+            #[derive(Debug, Clone, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WithoutFeatures {}
+
+            impl Part for WithoutFeatures {
+                const INSTRUMENTS: usize = 1;
+                const TAKES_MODEL: bool = true;
+
+                fn default_base() -> StrategyConfig {
+                    StrategyConfig {
+                        strategy_id: Some(StrategyId::from("NO_FEATURES-001")),
+                        ..Default::default()
+                    }
+                }
+
+                fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                    Ok(config.data.series.clone())
+                }
+            }
+
+            let load_err = StandardConfig::<WithoutFeatures>::load(TOML).unwrap_err();
+            assert_eq!(fields_of(&load_err), ["model"]);
+            assert!(load_err.to_string().contains("features"), "{load_err}");
+
+            let unvalidated: StandardConfig<WithoutFeatures> = toml::from_str(TOML).unwrap();
+            let validate_err: anyhow::Error = unvalidated.validate().unwrap_err().into();
+            assert_eq!(fields_of(&validate_err), ["model"]);
+            assert!(
+                validate_err.to_string().contains("features"),
+                "{validate_err}"
+            );
+
+            let blueprint_err = unvalidated.blueprint().unwrap_err();
+            assert!(
+                blueprint_err.to_string().contains("features"),
+                "{blueprint_err}"
+            );
+        }
+
+        #[rstest]
+        fn a_model_config_builds_a_blueprint() {
+            let config = load(TOML).unwrap();
+
+            let blueprint = config
+                .blueprint()
+                .unwrap()
+                .expect("a model config has a blueprint");
+            let expected = ModelBlueprint::new(
+                config.strategy_id(),
+                Modeled::features(&config).unwrap().unwrap(),
+                config.model(),
+                config.data_requirements(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                blueprint.fingerprint().unwrap(),
+                expected.fingerprint().unwrap()
             );
         }
     }

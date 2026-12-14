@@ -1,65 +1,121 @@
 <!-- markdownlint-disable-next-line MD041 -->
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-dark.svg" alt="Barents" width="520">
+  </picture>
 </p>
 
-# Helix trader
+## Introduction
 
-A systematic trading system in Rust built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader). The same strategy type runs in backtest, paper and live on Interactive Brokers, OKX, and IC Markets and Pepperstone (cTrader hedging accounts), and can read London Strategic Edge's market data, which trades nothing.
+Barents is a pure-Rust trading system built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) for multi-asset, multi-venue strategies.
+
+Data collection, model training, out-of-sample backtesting, and live execution run from a single strategy implementation and configuration. Bar construction, warmup, risk sizing, currency conversion, and venue account semantics stay aligned between simulation and live runs, reducing deployment divergence while keeping strategy code focused on trading logic.
+
+Model-driven strategies learn from full trade simulations, capturing spread, commissions, latency, and exit behavior in risk-normalized returns. Models train walk-forward with out-of-fold calibration and refresh on schedule during live runs without interrupting execution.
+
+Barents decouples market data from order execution per venue, pairing dedicated historical and live feeds with execution brokers without changing strategy code. Contract lifecycles such as futures rolls and rotating option chains stay consistent across historical fills, backtests, and live sessions.
+
+Live sessions validate feeds, instruments, and account configuration before connecting so errors surface at startup. Open orders and positions reconcile across restarts, and incoming live data records back into the local catalog for future research and retraining.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/barents-chart-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/barents-chart-light.png">
+    <img src="docs/assets/barents-chart-dark.png" alt="1611 Dutch Arctic chart of the Barents Sea" width="100%">
+  </picture>
+</p>
+
+> *Barents - after the Arctic Barents Sea, named for Dutch navigator Willem Barentsz.*
+>
+> *An open Arctic sea where Atlantic and polar currents meet. Here, multi-venue data, walk-forward modeling, and live execution meet in one codebase.*
 
 ## Quick start
 
-The build requires Rust (minimum in [Cargo.toml](Cargo.toml)), clang, cmake, mold and protoc; the linker is set in [.cargo/config.toml](.cargo/config.toml). Running live also needs Docker or Podman for IB Gateway and the live cache: see [live](src/live/README.md).
+### Prerequisites
 
-The maintained example uses IC Markets. Follow the [IC Markets setup](src/venues/ic/README.md) and create `.env` from [.env.example](.env.example) before filling its catalog.
+- **Build tools**: Rust (minimum version in [Cargo.toml](Cargo.toml)), `clang`, `cmake`, `mold`, and `protoc` (linker settings in [.cargo/config.toml](.cargo/config.toml)).
+- **Live runtime**: Docker or Podman for IB Gateway and the Redis execution cache ([Live](src/live/README.md)).
+
+### Build and run
+
+Barents ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IB setup](src/venues/ib/README.md), create `.env` from [.env.example](.env.example), and build the binary:
 
 ```sh
 cargo build --release
-target/release/helix-trader fill-catalog ema --config config/ema.toml \
-  --start 2026-01-01 --end 2026-10-01
-target/release/helix-trader backtest ema --config config/ema.toml \
-  --start 2026-02-01 --end 2026-10-01 \
-  --commission-rate 0.00003 --balance "10000 USD"
 ```
 
-The strategy config is the universe shared by `fill-catalog`, `backtest`, `live` and `train`, so check its venue requirements when changing instruments. Each command's `--help` lists what it does and its options.
+Four commands take a strategy from historical data to live execution (rule-based strategies skip `train`):
 
-Live trading can place real orders. Before running `live`, follow [live setup and the relevant venue guide](src/live/README.md), including account mode and credentials, and start on a demo account.
+```sh
+# 1. Pull required instrument definitions and historical series into a catalog
+target/release/barents fill-catalog model_ema \
+  --config config/model_ema.toml --start 2026-01-01 --end 2026-10-01
+
+# 2. (Model strategies) Build datasets and publish walk-forward models
+target/release/barents train model_ema \
+  --config config/model_ema.toml --from 2026-04-01 --to 2026-10-01
+
+# 3. Replay out of sample with explicit fees, balance, and optional latency
+target/release/barents backtest model_ema \
+  --config config/model_ema.toml --start 2026-04-01 --end 2026-10-01 \
+  --commission-per-quantity "0.005 USD" --balance "100000 USD"
+
+# 4. Run paper/demo or live with warmup, reconciliation, recording, and retrains
+target/release/barents live model_ema --config config/model_ema.toml
+```
+
+Run `barents <command> --help` for full CLI options. Live trading can place real orders; review [Live](src/live/README.md) and the target venue guide for account mode and credential setup, and run reference examples on paper or demo accounts only.
 
 ## Tests
 
-Run `cargo test` for the unit tests and the integration tests that run a strategy, such as the golden rows. What a test must prove, and where it goes, is in [testing](docs/testing.md).
+Run `cargo test` for unit and integration tests (including golden dataset rows). See [Testing](docs/testing.md) for test layers, fixtures, and conventions.
 
-After changing a strategy, also run its unit tests, which `strategy-tests` enables (see [testing](docs/testing.md)):
+After modifying a strategy, run its strategy-gated unit tests:
 
 ```sh
 cargo test --features strategy-tests --lib strategy::<name>::
 ```
 
-Lint with `cargo clippy --all-targets --all-features`; `--all-features` is for clippy only.
+Lint with `cargo clippy --all-targets --all-features` (`--all-features` is for linting only).
 
-Real-venue live tests are gated by `NAUTILUS_IB_RUN=1`, `NAUTILUS_OKX_RUN=1`, `NAUTILUS_CTRADER_RUN=ic` or `pepperstone`, or `NAUTILUS_LSE_RUN=1`. They can place orders or rotate tokens, so read the [live](src/live/README.md) and venue documentation first. Run one live module per process (see [testing](docs/testing.md)), for example:
+Real-venue live tests are gated by environment variables (`NAUTILUS_IB_RUN=1`, `NAUTILUS_OKX_RUN=1`, `NAUTILUS_CTRADER_RUN=ic` or `pepperstone`, `NAUTILUS_LSE_RUN=1`). They can place orders or rotate live OAuth tokens, so read [Live](src/live/README.md) and the venue guide first. Run one live test module per process ([Testing](docs/testing.md)):
 
 ```sh
-NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture
+NAUTILUS_IB_RUN=1 cargo test --test live ib_gateway:: -- --nocapture
 ```
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): design and process constraints.
-- [Testing](docs/testing.md): the test seams, where expected values come from, and the live tests.
-- [Documenting code](docs/documenting-code.md): comments, doc comments and their Rustdoc sections.
-- [Releases](docs/releases.md): how release notes are kept.
-- [Catalog](src/catalog/README.md): catalog filling.
-- [Strategy](src/strategy/README.md): strategy authoring and configuration.
-- [Model](src/model/README.md): model strategy internals.
-- [Option series](src/option_series/README.md): option series sets and their fill.
-- [Backtest](src/backtest/README.md): replay, costs and limitations.
-- [Live](src/live/README.md): node operations.
-- [Rolls](src/rolls/README.md): futures calendar and continuous bars.
-- Venues, each with its history, live data and account setup: [IB](src/venues/ib/README.md), [IC Markets](src/venues/ic/README.md), [Pepperstone](src/venues/pepperstone/README.md), [OKX](src/venues/okx/README.md), [LSE](src/venues/lse/README.md), [Databento](src/venues/databento/README.md).
-- Adapter crates: [cTrader](crates/ctrader/README.md), under IC Markets and Pepperstone; [LSE](crates/lse/README.md), a data client only.
+### Core guides
+
+- [Architecture](docs/architecture.md): Design rules, Nautilus integration, and process constraints.
+- [Testing](docs/testing.md): Test layers, fixtures, and live test isolation.
+- [Documentation](docs/documentation.md): README writing, comments, doc comments, and Rustdoc conventions.
+- [Releases](docs/releases.md): Release notes and publishing workflow.
+
+### Modules
+
+- [Catalog](src/catalog/README.md): Historical fills, preflight checks, and instrument identity.
+- [Strategy](src/strategy/README.md): Strategy authoring, config, sizing, bars, and warmup.
+- [Model](src/model/README.md): Model strategies, datasets, learners, calibration, meta-labeling, and stores.
+- [Option series](src/option_series/README.md): Option series definitions, contract sets, rotation, and live chains.
+- [Backtest](src/backtest/README.md): Replay semantics, fill models, costs, reports, and trades output.
+- [Live](src/live/README.md): Live node lifecycle, routing, Redis reconciliation, recording, and retraining.
+- [Rolls](src/rolls/README.md): Futures roll calendar, contract transitions, and continuous bars.
+
+### Venues and adapters
+
+- **Venues**: [IB](src/venues/ib/README.md), [IC Markets](src/venues/ic/README.md), [Pepperstone](src/venues/pepperstone/README.md), [OKX](src/venues/okx/README.md), [LSE](src/venues/lse/README.md), [Databento](src/venues/databento/README.md).
+- **Adapter crates**: [cTrader](crates/ctrader/README.md) (shared by IC Markets and Pepperstone) and [LSE](crates/lse/README.md) (data-only client).
+
+## Contributing
+
+Bug reports, fixes, test coverage, and documentation improvements are welcome. New features go through a high bar to keep Barents lean - open an issue first to check whether an idea fits before writing code.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and local checks. Contributions are licensed under [Apache-2.0](LICENSE).
 
 ## Disclaimer
 
-A personal research project, not financial advice. Trading carries risk of loss; run live only what you have backtested and paper traded.
+This is a personal research project and not financial advice. Trading involves risk of loss; deploy live only what you have thoroughly backtested and paper traded.

@@ -48,7 +48,7 @@ pub const CME_ESZ6_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_esz6_l1_json_documented.txt");
 
 /// A Level 2 session of GCZ6 in the `json` encoding, built from LSE's WebSocket documentation
-/// ("What you receive", "The record"), as helix's key holds no Level 2.
+/// ("What you receive", "The record"), as barents' key holds no Level 2.
 ///
 /// It has three changes of the book after the opening. The levels after each change are those of
 /// `GCZ26_BOOK`'s rows.
@@ -56,7 +56,7 @@ pub const CME_GCZ6_L2_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_gcz6_l2_json_documented.txt");
 
 /// A Level 3 session of GCZ6 in the `json` encoding, built from LSE's WebSocket documentation, as
-/// helix's key holds no Level 3.
+/// barents' key holds no Level 3.
 ///
 /// It has an opening with no book, then five order events. The orders are those of
 /// `GCZ26_ORDERS`. In each exchange message, the last one is flagged 128.
@@ -74,12 +74,12 @@ pub const CME_SYMBOL_UNAVAILABLE: &str =
     include_str!("../../test_data/cme_close_symbol_unavailable.json");
 
 /// The contract of `CME_ESZ6_DOCUMENTED` under Databento's id.
-pub const ESZ26: &str = "ESZ26.GLBX";
+pub const ESZ26: &str = "ESZ26.XCME";
 
 /// NVDA's sessions of Nasdaq TotalView at Levels 1, 2 and 3 in the `json` encoding.
 ///
 /// They are built from LSE's WebSocket documentation, which says the Nasdaq stream "sends the same
-/// messages for stocks" as the CME stream. They are built because no helix key holds a Nasdaq plan
+/// messages for stocks" as the CME stream. They are built because no barents key holds a Nasdaq plan
 /// (`test_data/README.md`). Each matches the GCZ6 or ESZ6 session of its level, with prices at a
 /// cent and the rows of `NVDA_BOOK` and `NVDA_ORDERS`.
 pub const NASDAQ_NVDA_L1_DOCUMENTED: &str =
@@ -322,6 +322,7 @@ pub struct MockExchangeStream {
     keys: Arc<Mutex<Vec<Option<String>>>>,
     released: Released,
     open_beside: OpenBeside,
+    closed: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl MockExchangeStream {
@@ -364,12 +365,17 @@ impl MockExchangeStream {
         let released: Released = Arc::default();
         let open: Open = Arc::default();
         let open_beside: OpenBeside = Arc::default();
+        let closed_count: Arc<(Mutex<usize>, Condvar)> = Arc::default();
         let (log, key_log, release) = (
             Arc::clone(&received),
             Arc::clone(&keys),
             Arc::clone(&released),
         );
-        let (open_log, beside_log) = (Arc::clone(&open), Arc::clone(&open_beside));
+        let (open_log, beside_log, closed_log) = (
+            Arc::clone(&open),
+            Arc::clone(&open_beside),
+            Arc::clone(&closed_count),
+        );
         let script = Arc::new(Mutex::new(script));
 
         std::thread::spawn(move || {
@@ -383,11 +389,11 @@ impl MockExchangeStream {
                     Arc::clone(&script),
                     Arc::clone(&release),
                 );
-                let (open, beside) = (Arc::clone(&open_log), Arc::clone(&beside_log));
-                #[expect(
-                    clippy::result_large_err,
-                    reason = "tungstenite's handshake callback refuses with its HTTP response"
-                )]
+                let (open, beside, closed_log) = (
+                    Arc::clone(&open_log),
+                    Arc::clone(&beside_log),
+                    Arc::clone(&closed_log),
+                );
                 let accepted =
                     tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
                         let key = request
@@ -416,10 +422,14 @@ impl MockExchangeStream {
                 std::thread::spawn(move || {
                     let closed = || {
                         let (connections, signal) = &*open;
-                        connections
-                            .lock()
-                            .expect("not poisoned")
-                            .retain(|(of, _)| *of != this);
+                        let mut connections = connections.lock().expect("not poisoned");
+                        let before = connections.len();
+                        connections.retain(|(of, _)| *of != this);
+                        if connections.len() < before {
+                            let (count, closed_signal) = &*closed_log;
+                            *count.lock().expect("not poisoned") += 1;
+                            closed_signal.notify_all();
+                        }
                         signal.notify_all();
                     };
                     let mut answered = false;
@@ -514,7 +524,26 @@ impl MockExchangeStream {
             keys,
             released,
             open_beside,
+            closed: closed_count,
         }
+    }
+
+    /// Blocks up to 10 s until at least `count` peer connections have closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than `count` connections close within 10 s.
+    pub fn wait_closed(&self, count: usize) {
+        let (closed, signal) = &*self.closed;
+        let guard = closed.lock().expect("not poisoned");
+        let (guard, _) = signal
+            .wait_timeout_while(guard, Duration::from_secs(10), |n| *n < count)
+            .expect("not poisoned");
+        assert!(
+            *guard >= count,
+            "expected at least {count} closed connections, saw {}",
+            *guard
+        );
     }
 
     /// Returns each connection's first subscription, by the connection, with the other

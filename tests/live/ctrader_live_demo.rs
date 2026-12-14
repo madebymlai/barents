@@ -15,7 +15,7 @@
 
 use std::{cell::RefCell, process::Command, rc::Rc, time::Duration};
 
-use helix_trader::{
+use barents::{
     live::Live,
     strategy::{requirements::DataRequirements, subscriptions::Subscriptions, warmup::Warmup},
 };
@@ -146,7 +146,7 @@ async fn live_gold_quotes_and_bars_built_from_them_follow_a_warmup_up_to_now() {
 
     let staging = tempfile::tempdir().unwrap();
     let live = Live {
-        trader_id: TraderId::from("HELIXTEST-101"),
+        trader_id: TraderId::from("BARENTSTEST-101"),
         venues: crate::venues(&[]),
         logging: LoggerConfig::default(),
         catalog: catalog.path().to_path_buf(),
@@ -171,7 +171,7 @@ async fn live_gold_quotes_and_bars_built_from_them_follow_a_warmup_up_to_now() {
     let interrupted = interrupt.is_finished();
     interrupt.abort();
 
-    common::cache::delete_trader("HELIXTEST-101").await;
+    common::cache::delete_trader("BARENTSTEST-101").await;
     ran.expect("the node stops within a minute of SIGINT")
         .unwrap();
     assert!(interrupted, "the node stopped before SIGINT");

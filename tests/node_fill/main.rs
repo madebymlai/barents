@@ -6,7 +6,7 @@
 //! The tests read the catalog, what each client was asked and by which name, and what the fill
 //! returns.
 //!
-//! The venue holds GCZ26 (`GCZ26.GLBX`) data over a weekend, from Friday 17 October 2025 to
+//! The venue holds GCZ26 (`GCZ26.XCEC`) data over a weekend, from Friday 17 October 2025 to
 //! Tuesday 21 October. Its book has a snapshot at 10:00 on Friday, Monday and Tuesday, and none on
 //! the weekend. It has one delta on Monday at 10:00, one minute bar closing on Friday at 10:00 and
 //! one funding rate on Friday at 08:00. A fill asks the definition first, then a window of one
@@ -31,8 +31,8 @@ use std::{
     time::Duration,
 };
 
-use helix_trader::{
-    catalog::{FillData, FillRequest, NodeClient, NodeFill, missing},
+use barents::{
+    catalog::{FillData, FillRequest, NodeClient, NodeFill, Windows, missing},
     strategy::requirements::{CatalogSeries, DataRequirements, SeriesSlice, TickSeries},
 };
 use jiff::{SignedDuration, Timestamp};
@@ -66,7 +66,7 @@ use nautilus_model::{
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
 
-const GCZ26: &str = "GCZ26.GLBX";
+const GCZ26: &str = "GCZ26.XCEC";
 
 const FRI: &str = "2025-10-17T00:00:00Z";
 const SAT: &str = "2025-10-18T00:00:00Z";
@@ -418,7 +418,7 @@ impl DataClient for FakeClient {
         let (start, end) = window(request.start, request.end);
         let id = request.single_instrument_id()?;
         let of = if self.venue.borrow().answer == Answer::OtherContract {
-            InstrumentId::from("GCQ26.GLBX")
+            InstrumentId::from("GCQ26.XCEC")
         } else {
             id
         };
@@ -504,15 +504,15 @@ fn reading(data: NautilusDataType) -> DataRequirements {
 }
 
 /// Fills through the node of `requirements` over `[start, end]` into `dir`, asking the fake `venue`
-/// for what the catalog lacks, in windows of `period`.
+/// for what the catalog lacks, in `windows`.
 fn fill(
     dir: &Path,
     venue: &Rc<RefCell<FakeVenue>>,
     requirements: &DataRequirements,
     (start, end): (Timestamp, Timestamp),
-    period: SignedDuration,
+    windows: Windows,
 ) -> anyhow::Result<()> {
-    fill_slices(dir, venue, &requirements.slices(start, end), period)
+    fill_slices(dir, venue, &requirements.slices(start, end), windows)
 }
 
 /// As `fill`, for `slices`.
@@ -520,18 +520,19 @@ fn fill_slices(
     dir: &Path,
     venue: &Rc<RefCell<FakeVenue>>,
     slices: &[SeriesSlice],
-    period: SignedDuration,
+    windows: Windows,
 ) -> anyhow::Result<()> {
     let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
     let requests = missing(&catalog, slices)?;
     let mut node = NodeFill::new();
-    node.add(fake_client(venue, "FAKE"), &requests, |_| period);
+    node.add(fake_client(venue, "FAKE"), &requests, |_| windows);
     run(node, dir)
 }
 
 /// Runs `node` into `dir`, and fails the test unless it ends within a minute, as `NodeFill` sets no
 /// deadline of its own.
 fn run(node: NodeFill, dir: &Path) -> anyhow::Result<()> {
+    let _turn = barents::live::node::turn();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -590,16 +591,23 @@ fn a_root_and_explicit_contract_ask_each_contract_once_over_its_required_window(
         0,
         TickSeries {
             data: NautilusDataType::TradeTick,
-            instrument_id: InstrumentId::from("GC.GLBX"),
+            instrument_id: InstrumentId::from("GC.XCEC"),
         },
     );
-    let august = InstrumentId::from("GCQ26.GLBX");
+    let august = InstrumentId::from("GCQ26.XCEC");
     let december = InstrumentId::from(GCZ26);
     let from = "2026-07-28T23:00:00Z";
     let roll = "2026-07-29T00:00:00Z";
     let to = "2026-07-29T01:00:00Z";
 
-    fill(dir.path(), &venue, &requirements, (ts(from), ts(to)), DAY).unwrap();
+    fill(
+        dir.path(),
+        &venue,
+        &requirements,
+        (ts(from), ts(to)),
+        Windows::Every(DAY),
+    )
+    .unwrap();
 
     assert_eq!(
         venue.borrow().asked,
@@ -623,12 +631,26 @@ fn each_day_is_asked_and_written_back_and_a_wider_fill_asks_only_the_new_day() {
         &venue,
         &book_of,
         (ts(FRI), end_before(TUE)),
-        DAY,
+        Windows::Every(DAY),
     )
     .unwrap();
-    fill(dir.path(), &venue, &book_of, (ts(FRI), ts(WED)), DAY).unwrap();
+    fill(
+        dir.path(),
+        &venue,
+        &book_of,
+        (ts(FRI), ts(WED)),
+        Windows::Every(DAY),
+    )
+    .unwrap();
     let asked_twice = venue.borrow().asked.len();
-    fill(dir.path(), &venue, &book_of, (ts(FRI), ts(WED)), DAY).unwrap();
+    fill(
+        dir.path(),
+        &venue,
+        &book_of,
+        (ts(FRI), ts(WED)),
+        Windows::Every(DAY),
+    )
+    .unwrap();
 
     // The weekend is asked once and answered empty. The second fill asks only for what Tuesday
     // adds, the third for nothing.
@@ -663,6 +685,46 @@ fn each_day_is_asked_and_written_back_and_a_wider_fill_asks_only_the_new_day() {
     assert_eq!(stored[0].id(), InstrumentId::from(GCZ26));
 }
 
+/// Growing windows of a day: Friday's holds data, so Saturday is a day long, and empty, so the
+/// next is two days, Sunday and Monday, whose data brings Tuesday back to a day. Each window is
+/// written back, the empty weekend's beside Friday's.
+#[rstest]
+fn growing_windows_double_over_an_empty_stretch_and_start_again_after_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let venue = FakeVenue::new(Answer::Data);
+
+    fill(
+        dir.path(),
+        &venue,
+        &reading(NautilusDataType::OrderBookDepth),
+        (ts(FRI), end_before(WED)),
+        Windows::Growing {
+            first: DAY,
+            longest: DAY * 4,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        venue.borrow().asked,
+        [
+            (FillData::Instrument(december()), ns(FRI), before(WED)),
+            (FillData::Depth(december()), ns(FRI), ns(SAT)),
+            (FillData::Depth(december()), after(SAT), ns(SUN)),
+            (FillData::Depth(december()), after(SUN), ns(TUE)),
+            (FillData::Depth(december()), after(TUE), before(WED)),
+        ]
+    );
+    assert_eq!(depth_lacking(dir.path(), (FRI, TUE)), []);
+    assert_eq!(
+        stored_book(dir.path()),
+        book()
+            .iter()
+            .map(|d| d.ts_init.as_u64())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// The book is stored over Friday to Monday, but for 0.2 s before Friday's midnight, the sliver a
 /// live node's daily promotions leave between their files. The venue holds nothing in it.
 #[rstest]
@@ -694,7 +756,7 @@ fn a_sliver_between_stored_files_is_asked_once_and_closed_by_its_write_back() {
             &venue,
             &book_of,
             (ts(FRI), end_before(TUE)),
-            DAY,
+            Windows::Every(DAY),
         )
         .unwrap();
     }
@@ -728,7 +790,7 @@ fn a_slow_client_is_asked_one_window_at_a_time_in_order() {
         &venue,
         &reading(NautilusDataType::OrderBookDepth),
         morning,
-        three_hours,
+        Windows::Every(three_hours),
     )
     .unwrap();
 
@@ -765,7 +827,7 @@ fn a_run_of_empty_windows_does_not_end_the_fill() {
         &venue,
         &reading(NautilusDataType::OrderBookDepth),
         (ts(FRI), end_before(WED)),
-        DAY,
+        Windows::Every(DAY),
     )
     .unwrap();
 
@@ -797,7 +859,7 @@ fn a_window_failing_keeps_those_before_it_and_the_next_fill_asks_only_from_it() 
     let book_of = reading(NautilusDataType::OrderBookDepth);
     let window = (ts(FRI), end_before(TUE));
 
-    let err = fill(dir.path(), &venue, &book_of, window, DAY)
+    let err = fill(dir.path(), &venue, &book_of, window, Windows::Every(DAY))
         .unwrap_err()
         .to_string();
 
@@ -813,7 +875,7 @@ fn a_window_failing_keeps_those_before_it_and_the_next_fill_asks_only_from_it() 
 
     venue.borrow_mut().answer = Answer::Data;
     venue.borrow_mut().asked.clear();
-    fill(dir.path(), &venue, &book_of, window, DAY).unwrap();
+    fill(dir.path(), &venue, &book_of, window, Windows::Every(DAY)).unwrap();
 
     assert_eq!(
         venue.borrow().asked,
@@ -842,7 +904,7 @@ fn a_failed_request_fails_the_fill_naming_it_and_writes_nothing(
     #[case] answer: Answer,
     #[case] failure: &str,
 ) {
-    let friday_on = "the book depths of GCZ26.GLBX over \
+    let friday_on = "the book depths of GCZ26.XCEC over \
                      [2025-10-17T00:00:00Z, 2025-10-18T23:59:59.999999999Z]";
     let dir = tempfile::tempdir().unwrap();
     let venue = FakeVenue::new(answer);
@@ -852,7 +914,7 @@ fn a_failed_request_fails_the_fill_naming_it_and_writes_nothing(
         &venue,
         &reading(NautilusDataType::OrderBookDepth),
         (ts(FRI), end_before(SUN)),
-        DAY,
+        Windows::Every(DAY),
     )
     .unwrap_err()
     .to_string();
@@ -881,9 +943,11 @@ fn each_request_is_answered_by_the_client_it_names() {
     node.add(
         fake_client(&definitions, "DEFINITIONS"),
         &definition,
-        |_| DAY,
+        |_| Windows::Every(DAY),
     );
-    node.add(fake_client(&history, "HISTORY"), &book, |_| DAY);
+    node.add(fake_client(&history, "HISTORY"), &book, |_| {
+        Windows::Every(DAY)
+    });
 
     run(node, dir.path()).unwrap();
 
@@ -916,13 +980,13 @@ fn rows_the_engine_does_not_write_back_fail_the_fill_naming_the_request() {
         &venue,
         &reading(NautilusDataType::TradeTick),
         (ts(FRI), end_before(SAT)),
-        DAY,
+        Windows::Every(DAY),
     )
     .unwrap_err()
     .to_string();
 
     assert!(
-        err.contains("the trades of GCZ26.GLBX over [2025-10-17T00:00:00Z"),
+        err.contains("the trades of GCZ26.XCEC over [2025-10-17T00:00:00Z"),
         "{err}"
     );
     assert!(err.contains("write-back failed"), "{err}");
@@ -938,7 +1002,7 @@ fn book_deltas_are_asked_a_day_a_request_and_written_back() {
         &venue,
         &reading(NautilusDataType::OrderBookDelta),
         (ts(MON), end_before(WED)),
-        DAY,
+        Windows::Every(DAY),
     )
     .unwrap();
 
@@ -959,7 +1023,7 @@ fn book_deltas_are_asked_a_day_a_request_and_written_back() {
     assert_eq!(stored, [delta("2025-10-20T10:00:00Z")]);
 }
 
-const BARS: &str = "GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL";
+const BARS: &str = "GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL";
 
 /// Returns GCZ26's minute bar closing at `close`, stamped at its close as Databento's client stamps
 /// bars by default (`bars_timestamp_on_close`).
@@ -1009,7 +1073,7 @@ fn bars_and_funding_are_asked_a_day_a_request_and_written_back_under_their_serie
         },
     ];
 
-    fill_slices(dir.path(), &venue, &slices, DAY).unwrap();
+    fill_slices(dir.path(), &venue, &slices, Windows::Every(DAY)).unwrap();
 
     let bars = FillData::Bars(BarType::from(BARS));
     assert_eq!(

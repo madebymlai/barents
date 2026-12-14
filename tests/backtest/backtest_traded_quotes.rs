@@ -8,7 +8,7 @@
 
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, sync::Arc};
 
-use helix_trader::{
+use barents::{
     backtest::Backtest,
     strategy::{Part, StandardConfig},
 };
@@ -30,7 +30,7 @@ use nautilus_trading::{
 use rstest::rstest;
 use serde::Deserialize;
 
-use crate::common::{glbx, ic};
+use crate::common::{ic, xcec};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +47,7 @@ impl Part for Reader {
         }
     }
 
-    fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<helix_trader::strategy::Series>> {
+    fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<barents::strategy::Series>> {
         Ok(config.data.series.clone())
     }
 }
@@ -55,7 +55,7 @@ impl Part for Reader {
 /// Builds the config that trades IC's gold and reads it through `data` alone, the series keyed by
 /// `key`: `instrument_id` or, for custom data, `identifier`.
 fn config(data: &str, key: &str) -> StandardConfig<Reader> {
-    nautilus_serialization::ensure_custom_data_registered::<glbx::Imbalance>();
+    nautilus_serialization::ensure_custom_data_registered::<xcec::Imbalance>();
     StandardConfig::load(&format!(
         r#"
         [data]
@@ -143,12 +143,12 @@ impl DataActor for Buyer {
 }
 
 fn imbalance_type() -> DataType {
-    DataType::new(glbx::IMBALANCE, None, Some(ic::INSTRUMENT_ID.to_string()))
+    DataType::new(xcec::IMBALANCE, None, Some(ic::INSTRUMENT_ID.to_string()))
 }
 
 fn store_imbalances(catalog: &tempfile::TempDir) {
-    nautilus_serialization::ensure_custom_data_registered::<glbx::Imbalance>();
-    let data: Vec<CustomData> = glbx::imbalances()
+    nautilus_serialization::ensure_custom_data_registered::<xcec::Imbalance>();
+    let data: Vec<CustomData> = xcec::imbalances()
         .into_iter()
         .map(|imbalance| CustomData::new(Arc::new(imbalance), imbalance_type()))
         .collect();

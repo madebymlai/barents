@@ -25,8 +25,8 @@ class TestWorkarounds(unittest.TestCase):
         self.assertEqual(found("src/a.rs", "/// Temporary: the fill goes later.\nfn a() {}\n"), [(1, ())])
 
     def test_a_citation_anywhere_in_the_comment_block_counts(self) -> None:
-        text = "//! It stands in for Nautilus: the query is built here.\n//!\n//! helix-trader issue #15\n//! (<https://github.com/owner/helix-trader/issues/15>).\n"
-        self.assertEqual(found("src/a.rs", text), [(1, (("helix-trader", 15),))])
+        text = "//! It stands in for Nautilus: the query is built here.\n//!\n//! barents issue #15\n//! (<https://github.com/owner/barents/issues/15>).\n"
+        self.assertEqual(found("src/a.rs", text), [(1, (("barents", 15),))])
 
     def test_a_citation_in_another_comment_block_does_not_count(self) -> None:
         text = "// A hack around the client.\nlet x = 1;\n// nautilus_trader#1\n"
@@ -45,9 +45,9 @@ class TestWorkarounds(unittest.TestCase):
         self.assertEqual(found("src/README.md", text), [(1, ())])
 
     def test_a_venue_client_in_src_needs_a_citation_above(self) -> None:
-        cited = "// The adapter reads no leverage: helix-trader#21.\nlet http = HttpClient::builder()\n"
+        cited = "// The adapter reads no leverage: barents#21.\nlet http = HttpClient::builder()\n"
         bare = "let http = HttpClient::builder()\n"
-        self.assertEqual(found("src/venues/okx/account.rs", cited), [(2, (("helix-trader", 21),))])
+        self.assertEqual(found("src/venues/okx/account.rs", cited), [(2, (("barents", 21),))])
         self.assertEqual(found("src/venues/okx/account.rs", bare), [(1, ())])
 
     def test_an_adapter_crate_builds_its_venue_client_freely(self) -> None:

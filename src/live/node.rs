@@ -40,7 +40,7 @@ use crate::model::launcher::RetrainActor;
 /// Nautilus' data engine makes the first data client with no venue the default
 /// (`DataEngine::register_client`, crates/data/src/engine/registry.rs:44). It registers clients in
 /// the node builder's `HashMap` order (crates/live/src/node/builder.rs:94, :642). It refuses to
-/// make a second client the default (`set_default_client`, registry.rs:101). Helix routes every
+/// make a second client the default (`set_default_client`, registry.rs:101). Barents routes every
 /// venue a run reads, so nothing depends on which client becomes the default.
 pub struct Clients {
     pub data_factory: Box<dyn DataClientFactory>,
@@ -92,7 +92,7 @@ pub fn build(
         catalog,
     );
     let mut builder = LiveNodeBuilder::from_config(config)?
-        .with_name("HELIX")
+        .with_name("BARENTS")
         .with_delay_post_stop_secs(5);
 
     if let Some(cache_database) = cache_database {
@@ -214,6 +214,19 @@ fn config(
     }
 }
 
+/// Waits for the process's live node to be free, for a test that builds one.
+///
+/// Nautilus allows one `LiveNode` a process (`LiveNode::acquire_process`), and `cargo test` runs a
+/// binary's tests on parallel threads. A test holds the turn until its node is dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static NODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // A test that failed holding the turn poisons it, and leaves no node behind
+    NODE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use ahash::AHashSet;
@@ -231,7 +244,7 @@ mod tests {
     fn offline_node() -> LiveNode {
         let config = LiveNodeConfig {
             environment: Environment::Live,
-            trader_id: TraderId::from("HELIX-001"),
+            trader_id: TraderId::from("BARENTS-001"),
             ..Default::default()
         };
         LiveNodeBuilder::from_config(config)
@@ -261,6 +274,7 @@ mod tests {
             "#,
         )
         .unwrap();
+        let _turn = super::turn();
         let mut node = offline_node();
         let strategy = EmaCross::live(config).unwrap();
         let gold = InstrumentId::from("XAUUSD.ICMARKETS");
@@ -283,7 +297,7 @@ mod tests {
             staging: "/data/staging".into(),
         };
         config(
-            TraderId::from("HELIX-001"),
+            TraderId::from("BARENTS-001"),
             UUID4::from(INSTANCE_ID),
             LoggerConfig::default(),
             CacheConfig::default(),

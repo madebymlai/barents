@@ -23,10 +23,10 @@ use bollard::{
 };
 use nautilus_infrastructure::redis::cache::RedisCacheConfig;
 
-const CONTAINER: &str = "helix-redis";
+const CONTAINER: &str = "barents-redis";
 /// Redis 7.4. Nautilus needs 6.2 or later.
 const IMAGE: &str = "docker.io/library/redis:7.4.11-alpine";
-const VOLUME: &str = "helix-redis-data";
+const VOLUME: &str = "barents-redis-data";
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 6379;
 
@@ -84,7 +84,8 @@ async fn start_container(docker: &Docker) -> anyhow::Result<()> {
     docker
         .start_container(CONTAINER, None::<StartContainerOptions>)
         .await
-        .with_context(|| format!("starting {CONTAINER}"))
+        .with_context(|| format!("starting {CONTAINER}"))?;
+    Ok(())
 }
 
 fn container() -> ContainerCreateBody {
@@ -145,7 +146,7 @@ mod tests {
             ["redis-server", "--appendonly", "yes"]
         );
         let host = container.host_config.unwrap();
-        assert_eq!(host.binds.unwrap(), ["helix-redis-data:/data"]);
+        assert_eq!(host.binds.unwrap(), ["barents-redis-data:/data"]);
     }
 
     #[rstest]
