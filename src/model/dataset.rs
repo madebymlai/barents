@@ -69,6 +69,7 @@ use std::{
 
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     custom_data,
@@ -86,11 +87,13 @@ use super::{
     decide::{self, DecisionRule},
     earnings::Trade,
     features::{FeatureSet, Fingerprint},
+    handle::{Mode, SettledRows},
     targets::{self, PerSide, Side, TargetConfig, TargetRow},
 };
 use crate::{
-    backtest::{Commission, Latency},
-    strategy::{requirements::DataRequirements, warmup},
+    backtest::{self, Backtest, Commission, Latency},
+    catalog,
+    strategy::{Part, Runnable, StandardConfig, requirements::DataRequirements, warmup},
 };
 
 /// The version of the code that makes every strategy's rows, and of the `Manifest`.
@@ -300,6 +303,77 @@ impl SettledSpan {
     }
 }
 
+/// The window of one dataset replay: `[start, end]`, with decisions suppressed before
+/// `deciding_from`.
+///
+/// `start` precedes `deciding_from` by the features' warmup so indicators warm on the replay
+/// without opening targets before `deciding_from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySpan {
+    pub start: Timestamp,
+    pub deciding_from: Timestamp,
+    pub end: Timestamp,
+}
+
+/// Refuses a model run unless `catalog` holds the instruments `config` trades and converts
+/// through, and `[trade] conversions` reach the P&L currency of each traded instrument from the
+/// dataset balance (`[model] dataset`, `backtest::refuse_balance`).
+///
+/// # Errors
+///
+/// Returns an error if the catalog cannot be read, a traded instrument or conversion pair is
+/// missing from `catalog`, or the pairs do not reach a traded instrument's P&L currency from the
+/// dataset balance currency.
+pub fn refuse_balance<P: Part>(catalog: &Path, config: &StandardConfig<P>) -> anyhow::Result<()> {
+    let traded = catalog::instruments(catalog, &config.trade.instrument_ids())
+        .context("reading the instruments traded")?;
+    let pairs = catalog::instruments(catalog, config.trade.conversions.pairs())
+        .context("reading the pairs of [trade] conversions")?;
+    backtest::refuse_balance(config.model().dataset.balance, &traded, &pairs).context(
+        "the dataset balance ([model] dataset), which a model's targets and the decisions' \
+         payoff features are sized at",
+    )
+}
+
+/// Returns the rows that the model strategy `S` of `config` settles over `span`, replaying
+/// `[span.start, span.end]` from `catalog` and suppressing decisions before `span.deciding_from`.
+///
+/// Runs on hedging, frozen, margin-free venues at the commission, latency, and balance declared in
+/// `[model] dataset` (`Backtest::run_dataset`).
+///
+/// # Errors
+///
+/// Returns an error if the strategy cannot be built, the run fails, or a target's order was denied
+/// or a side's reference size rounds to none (`SettledRows::take`).
+pub fn replay<S: Runnable>(
+    catalog: &Path,
+    config: &StandardConfig<S::Params>,
+    span: ReplaySpan,
+    logging: LoggerConfig,
+) -> anyhow::Result<Vec<TargetRow>> {
+    let mut requirements = config.data_requirements();
+    requirements.warmup = SignedDuration::ZERO;
+    let rows = SettledRows::default();
+    let mode = Mode::Dataset {
+        rows: rows.clone(),
+        deciding_from: span.deciding_from,
+    };
+    let venue = config.model().dataset;
+    let backtest = Backtest {
+        catalog: catalog.to_path_buf(),
+        requirements,
+        start: span.start,
+        end: span.end,
+        commission: venue.commission,
+        latency: venue.latency,
+        pairs: config.trade.untraded_pairs(),
+        balance: venue.balance,
+        logging,
+    };
+    backtest.run_dataset(S::new(config.clone(), mode)?)?;
+    rows.take()
+}
+
 /// The dataset of one strategy in a catalog.
 #[derive(Debug, Clone)]
 pub struct Dataset {
@@ -350,7 +424,7 @@ impl Dataset {
         &self,
         first: Date,
         last: Date,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
     ) -> anyhow::Result<Vec<Date>> {
         let missing = self.missing(first, last)?;
         let (Some(&first), Some(&last)) = (missing.first(), missing.last()) else {
@@ -358,7 +432,11 @@ impl Dataset {
         };
         let from = start_of(first)?;
         let to = start_of(last.tomorrow()?)? + self.settles_within;
-        let rows = replay(from - self.warmup, to)?;
+        let rows = replay(ReplaySpan {
+            start: from - self.warmup,
+            deciding_from: from,
+            end: to,
+        })?;
         self.write(&rows, from, to)?;
         Ok(missing)
     }
@@ -376,7 +454,7 @@ impl Dataset {
         &self,
         from: Timestamp,
         at: Timestamp,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
     ) -> anyhow::Result<(SettledSpan, DaysRead)> {
         let (first, last) = days(from, at);
         let first_missing = self.missing(first, last)?.first().copied();
@@ -392,7 +470,11 @@ impl Dataset {
 
         if let Some(day) = first_missing {
             let start = start_of(day)?;
-            let replayed = replay(start - self.warmup, at)?;
+            let replayed = replay(ReplaySpan {
+                start: start - self.warmup,
+                deciding_from: start,
+                end: at,
+            })?;
             self.write(&replayed, start, at)?;
             let missing: BTreeSet<Date> = self.missing(first, last)?.into_iter().collect();
             unsettled.extend(
@@ -445,7 +527,7 @@ impl Dataset {
         &self,
         from: Timestamp,
         at: Timestamp,
-        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        replay: impl FnOnce(ReplaySpan) -> anyhow::Result<Vec<TargetRow>>,
     ) -> anyhow::Result<(Vec<DatasetRow>, DaysRead)> {
         let (span, read) = self.prepare(from, at, replay)?;
         let rows = self.read_settled(from, at, &span)?;
@@ -456,12 +538,6 @@ impl Dataset {
     #[must_use]
     pub const fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
-    }
-
-    /// Returns the warmup duration `build` and `prepare` prepend before the first missing day.
-    #[must_use]
-    pub const fn warmup(&self) -> SignedDuration {
-        self.warmup
     }
 
     /// Returns the days `first` to `last` that the catalog does not cover, a partly covered day
@@ -1225,15 +1301,19 @@ mod tests {
         let mut replays = vec![];
 
         dataset
-            .build(day("2026-01-05"), day("2026-01-05"), |from, to| {
-                replays.push((from, to));
+            .build(day("2026-01-05"), day("2026-01-05"), |span| {
+                replays.push(span);
                 Ok(vec![])
             })
             .unwrap();
 
         assert_eq!(
             replays,
-            [(at("2026-01-05T00:00:00Z"), at("2026-01-06T02:01:30Z"))]
+            [ReplaySpan {
+                start: at("2026-01-05T00:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-06T02:01:30Z"),
+            }]
         );
     }
 
@@ -1711,8 +1791,8 @@ mod tests {
         let mut replays = vec![];
 
         let built = dataset
-            .build(day("2026-01-05"), day("2026-01-07"), |from, to| {
-                replays.push((from, to));
+            .build(day("2026-01-05"), day("2026-01-07"), |span| {
+                replays.push(span);
                 Ok(rows.to_vec())
             })
             .unwrap();
@@ -1720,7 +1800,11 @@ mod tests {
         assert_eq!(built, [day("2026-01-05"), day("2026-01-07")]);
         assert_eq!(
             replays,
-            [(at("2026-01-05T00:00:00Z"), at("2026-01-08T02:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-05T00:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-08T02:00:00Z"),
+            }]
         );
         assert!(
             dataset
@@ -1762,8 +1846,8 @@ mod tests {
         let mut replays = vec![];
 
         let built = dataset
-            .build(day("2026-01-05"), day("2026-01-05"), |from, to| {
-                replays.push((from, to));
+            .build(day("2026-01-05"), day("2026-01-05"), |span| {
+                replays.push(span);
                 Ok(rows.to_vec())
             })
             .unwrap();
@@ -1771,7 +1855,11 @@ mod tests {
         assert_eq!(built, [day("2026-01-05")]);
         assert_eq!(
             replays,
-            [(at("2026-01-04T22:00:00Z"), at("2026-01-06T02:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-04T22:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-06T02:00:00Z"),
+            }]
         );
         assert_bits_eq(
             &dataset
@@ -1801,8 +1889,8 @@ mod tests {
             .settled(
                 at("2026-01-05T00:00:00Z"),
                 at("2026-01-05T12:00:00Z"),
-                |from, to| {
-                    replays.push((from, to));
+                |span| {
+                    replays.push(span);
                     Ok(rows.to_vec())
                 },
             )
@@ -1810,7 +1898,11 @@ mod tests {
 
         assert_eq!(
             replays,
-            [(at("2026-01-04T22:00:00Z"), at("2026-01-05T12:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-04T22:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-05T12:00:00Z"),
+            }]
         );
         assert_bits_eq(&settled, &[stored("2026-01-05T09:00:00Z", vec![2.0], 1.0)]);
     }
@@ -1821,13 +1913,11 @@ mod tests {
         let dataset = dataset(dir.path(), STRATEGY, 1);
         let rows = [row("2026-01-05T09:00:00Z", vec![1.0], "1")];
         dataset
-            .build(day("2026-01-05"), day("2026-01-05"), |_, _| {
-                Ok(rows.to_vec())
-            })
+            .build(day("2026-01-05"), day("2026-01-05"), |_| Ok(rows.to_vec()))
             .unwrap();
 
         let built = dataset
-            .build(day("2026-01-05"), day("2026-01-05"), |_, _| {
+            .build(day("2026-01-05"), day("2026-01-05"), |_| {
                 panic!("a second build replayed")
             })
             .unwrap();
@@ -1875,8 +1965,8 @@ mod tests {
             .settled(
                 at("2026-01-05T09:00:00Z"),
                 at("2026-01-07T10:00:00Z"),
-                |from, to| {
-                    replays.push((from, to));
+                |span| {
+                    replays.push(span);
                     Ok(rows.to_vec())
                 },
             )
@@ -1884,7 +1974,11 @@ mod tests {
 
         assert_eq!(
             replays,
-            [(at("2026-01-05T00:00:00Z"), at("2026-01-07T10:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-05T00:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-07T10:00:00Z"),
+            }]
         );
         assert_eq!(
             days,
@@ -1912,23 +2006,28 @@ mod tests {
             row("2026-01-06T09:00:00Z", vec![2.0], "1"),
             row("2026-01-07T08:00:00Z", vec![3.0], "1"),
         ];
-        dataset
-            .settled(from, end, |_, _| Ok(rows.to_vec()))
-            .unwrap();
+        dataset.settled(from, end, |_| Ok(rows.to_vec())).unwrap();
         let mut replays = vec![];
 
         let missing = dataset
             .missing(day("2026-01-05"), day("2026-01-07"))
             .unwrap();
         let (settled, days) = dataset
-            .settled(from, end, |from, to| {
-                replays.push((from, to));
+            .settled(from, end, |span| {
+                replays.push(span);
                 Ok(rows[2..].to_vec())
             })
             .unwrap();
 
         assert_eq!(missing, [day("2026-01-07")]);
-        assert_eq!(replays, [(at("2026-01-07T00:00:00Z"), end)]);
+        assert_eq!(
+            replays,
+            [ReplaySpan {
+                start: at("2026-01-07T00:00:00Z"),
+                deciding_from: at("2026-01-07T00:00:00Z"),
+                end,
+            }]
+        );
         assert_eq!(
             days,
             DaysRead {
@@ -1962,7 +2061,7 @@ mod tests {
             .settled(
                 at("2026-01-05T00:00:00Z"),
                 at("2026-01-06T00:00:00Z"),
-                |_, _| panic!("a cached span replayed"),
+                |_| panic!("a cached span replayed"),
             )
             .unwrap();
 
@@ -1993,8 +2092,8 @@ mod tests {
             .prepare(
                 at("2026-01-05T00:00:00Z"),
                 at("2026-01-07T10:00:00Z"),
-                |from, to| {
-                    replays.push((from, to));
+                |replay_span| {
+                    replays.push(replay_span);
                     Ok(rows.to_vec())
                 },
             )
@@ -2002,7 +2101,11 @@ mod tests {
 
         assert_eq!(
             replays,
-            [(at("2026-01-04T22:00:00Z"), at("2026-01-07T10:00:00Z"))]
+            [ReplaySpan {
+                start: at("2026-01-04T22:00:00Z"),
+                deciding_from: at("2026-01-05T00:00:00Z"),
+                end: at("2026-01-07T10:00:00Z"),
+            }]
         );
         assert_eq!(
             days,
@@ -2047,5 +2150,84 @@ mod tests {
                 stored("2026-01-07T08:30:00Z", vec![4.0], 1.0),
             ],
         );
+    }
+
+    #[rstest]
+    #[case::matching_currency("10000000 USD", true)]
+    #[case::unconverted_currency("10000000 EUR", false)]
+    fn refuse_balance_checks_the_dataset_balance_against_catalog_instruments(
+        #[case] balance: &str,
+        #[case] accepted: bool,
+    ) {
+        use nautilus_common::config::ConfigResult;
+        use nautilus_model::instruments::{InstrumentAny, stubs::cfd_gold};
+        use nautilus_trading::strategy::StrategyConfig;
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Modeled {}
+
+        impl Part for Modeled {
+            const INSTRUMENTS: usize = 1;
+            const INDICATORS: &'static [&'static dyn crate::strategy::Declaration] = &[&MIDS[0]];
+            const TAKES_MODEL: bool = true;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from(STRATEGY)),
+                    ..Default::default()
+                }
+            }
+
+            fn features(_config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                Ok(Some(features(1)))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+        let mut gold = cfd_gold();
+        gold.id = InstrumentId::from(GOLD);
+        catalog
+            .write_instruments(vec![InstrumentAny::Cfd(gold)])
+            .unwrap();
+        let toml = format!(
+            r#"
+            [data]
+            series = [{{ data = "quotes", instrument_id = "{GOLD}" }}]
+            warmup = "1h"
+
+            [indicators]
+            mid_0 = {{ period = 1, price_type = "MID" }}
+
+            [trade]
+            instruments = [{{ instrument_id = "{GOLD}" }}]
+            risk = "0.5%"
+
+            [model]
+            dataset = {{ commission = {{ rate = "0.00003" }}, balance = "{balance}" }}
+            decision = {{ every = "1h" }}
+            target = {{ limit = "30m", atr = {{ period = 1 }} }}
+            retrain = "24h"
+
+            [model.primary]
+            window = "48h"
+            label = {{ net_r = {{ margin = {{ long = "0.5R" }} }} }}
+            min_horizons = 1
+            learner = {{ kind = "baseline" }}
+            "#
+        );
+        let config = StandardConfig::<Modeled>::load(&toml).unwrap();
+
+        let result = refuse_balance(dir.path(), &config);
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(e) = result {
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("EUR") && text.contains("USD") && text.contains(GOLD),
+                "{text}"
+            );
+        }
     }
 }

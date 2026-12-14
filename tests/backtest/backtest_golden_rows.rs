@@ -18,24 +18,15 @@
 use std::{fmt::Write as _, fs, path::Path};
 
 use barents::{
-    backtest::Backtest,
-    model::{
-        dataset::{self, DatasetRow},
-        handle::{Mode, SettledRows},
-    },
-    strategy::{
-        Runnable,
-        model_ema::{ModelEma, ModelEmaConfig},
-    },
+    model::dataset::{self, DatasetRow},
+    strategy::model_ema::{ModelEma, ModelEmaConfig},
 };
 use jiff::{SignedDuration, Timestamp};
+use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_core::UnixNanos;
 use rstest::rstest;
 
-use crate::common::{
-    dataset::{backtest, walk},
-    ic,
-};
+use crate::common::{dataset::walk, ic};
 
 const CONFIG: &str = r#"
     [data]
@@ -93,20 +84,13 @@ fn the_rows_of_the_example_model_strategy_are_the_snapshots() {
         .unwrap();
     let (first, last) = dataset::days(from, to - SignedDuration::from_nanos(1));
     dataset
-        .build(first, last, |start, end| {
-            let requirements = config.data_requirements();
-            let rows = SettledRows::default();
-            let mode = Mode::Dataset {
-                rows: rows.clone(),
-                deciding_from: start + dataset.warmup(),
-            };
-            let backtest = Backtest {
-                bar_types: requirements.bar_types,
-                ticks: requirements.ticks,
-                ..backtest(catalog.path(), start, end)
-            };
-            backtest.run_dataset(ModelEma::new(config.clone(), mode)?)?;
-            let settled = rows.take()?;
+        .build(first, last, |span| {
+            let settled = dataset::replay::<ModelEma>(
+                catalog.path(),
+                &config,
+                span,
+                LoggerConfig::default(),
+            )?;
             assert!(
                 settled
                     .iter()

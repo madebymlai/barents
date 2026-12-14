@@ -10,7 +10,7 @@ Reference examples (bound by the [examples disclaimer](../strategy/examples/READ
 
 ## Authoring and decisions
 
-A model strategy's `Part` sets `TAKES_MODEL = true`, builds its `FeatureSet` via `Part::features`, and delegates `Part::reads` to `model::reads`. Implement `strategy::Runnable` (`Runnable::new` creates `ModelHandle::from_config(&config, &mode)`, which derives `StandardConfig::blueprint`) and export `visit` with `visitor.visit::<S>()`.
+A model strategy's `Part` sets `TAKES_MODEL = true` and builds its `FeatureSet` via `Part::features` (leaving `Part::reads` at its default, as validation derives read series from `Part::features` and the target ATR). Implement `strategy::Runnable` (`Runnable::new` creates `ModelHandle::from_config(&config, &mode)`, which derives `StandardConfig::blueprint`) and export `visit` with `visitor.visit::<S>()`.
 
 `ModelHandle` makes decisions but never submits orders directly. The strategy forwards order and time events to the handle (routing time events to `orders::on_time_event` first) and calls `orders::arm_open_trades` on start.
 
@@ -65,7 +65,7 @@ Features feed both levels by default unless scoped in code with `Declared::new("
 
 - Every feature is computed and stored in the dataset regardless of level scope, so one dataset supports any primary/meta split.
 - Each level's input row contains shared features plus its own scoped features in declaration order (`LevelFeatures` in [`features.rs`](features.rs)), followed by rule-specific columns (`PairProjection`, `SideProjection`, `MetaProjection` in [`projection.rs`](projection.rs)): a two-sided primary appends `mean_<p>` and `diff_<p>` payoff features; a one-sided primary appends that side's payoff features; a meta appends the picked side's payoff features plus `PICKED_FEATURES` ([Meta-labeling](#meta-labeling)).
-- Scoping a feature to `.meta()` when `[model.meta]` is absent fails `ModelBlueprint::new`. Moving a feature between levels changes the fingerprint.
+- Scoping a feature to `.meta()` when `[model.meta]` is absent fails `StandardConfig::load` and `ModelBlueprint::new`. Moving a feature between levels changes the fingerprint.
 
 #### Event filter
 
@@ -159,7 +159,7 @@ A dataset run opens both long and short target trades on every eligible decision
 
 - Exits may mix basis-point and ATR distances and round to the nearest tick. ATR bars derive from the traded instrument's quotes, trades, or source bars.
 - Market/data edge cases (cold or zero ATR, missing reference price, exit rounded to reference price, missing FX conversion rate) leave the decision unsettled, logging a warning and omitting the row without failing the build.
-- Inverse instruments, commissions outside the instrument's P&L currency, and unreachable dataset balance currencies fail startup before any build (`backtest::refuse_balance`).
+- Inverse instruments, commissions outside the instrument's P&L currency, and unreachable dataset balance currencies fail startup before any build (`dataset::refuse_balance` / `backtest::refuse_balance`).
 
 #### Frozen account
 
@@ -195,7 +195,7 @@ Each `DatasetRow` ([`dataset.rs`](dataset.rs)) is self-contained:
 
 ### Building datasets
 
-Datasets store by day keyed by strategy and fingerprint. Builds replay from `first_missing_day - warmup` through `last_day + limit (+ latency + 1m)` using existing catalog data (without fetching missing history), keeping `Warmup::is_warming()` true until `first_missing_day` (`Mode::Dataset { deciding_from }`) so no simulated target brackets open during the warmup prefix.
+Datasets store by day keyed by strategy and fingerprint. Builds pass a `ReplaySpan { start, deciding_from, end }` (replaying `first_missing_day - warmup` through `last_day + limit (+ latency + 1m)` via `dataset::replay` on existing catalog data without fetching missing history), keeping `Warmup::is_warming()` true until `deciding_from` (`Mode::Dataset { deciding_from }`) so no simulated target brackets open during the warmup prefix.
 
 - **Warmup sizing**: Declare `FeatureSetBuilder::warmup` to cover the full causal dependency depth of every feature and event filter so replaying from `t - warmup` and from `t - warmup - Δ` agree at `t` (start-time invariance). Calendar-anchored or chained periodic refits must include the full anchor-plus-lookback depth, not just the inner lookback window. Recursive features (EMA, Wilder ATR) need roughly 5x to 10x their longest period to make start-state dependence negligible. Warmup is calendar time, so size it to cover required trading bars across the longest market closure (weekends/holidays). Longer warmups increase live history requests (one 23-hour request per series) and single-timestamp `train --at` replay time.
 - **Maintenance**: Rebuilding deletes existing covered day files before rewriting. Never consolidate the dataset directory (consolidation destroys per-day intervals). Incomplete days at `train --at t` replay up to `t` without caching as complete. Never run concurrent writers (such as a backtest and live retraining) against the same catalog and store.

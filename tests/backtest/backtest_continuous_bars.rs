@@ -4,7 +4,10 @@
 //! the roll), so the spread is 49.00. The bars are 30-minute LAST bars over a run from 23:00 to
 //! 01:00.
 
-use barents::backtest::{Backtest, Commission};
+use barents::{
+    backtest::{Backtest, Commission},
+    strategy::requirements::DataRequirements,
+};
 use jiff::Timestamp;
 use nautilus_common::logging::logger::LoggerConfig;
 use nautilus_model::{
@@ -27,10 +30,10 @@ const BARS: &str = "GC.XCEC-30-MINUTE-LAST-INTERNAL";
 fn backtest(catalog: &TempDir) -> Backtest {
     Backtest {
         catalog: catalog.path().to_path_buf(),
-        bar_types: vec![BarType::from(BARS)],
-        ticks: vec![],
-        custom: vec![],
-        options: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(BARS)],
+            ..Default::default()
+        },
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),

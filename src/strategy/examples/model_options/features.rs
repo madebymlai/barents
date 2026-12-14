@@ -11,13 +11,12 @@ use std::rc::Rc;
 
 use jiff::Timestamp;
 
+use super::{ModelOptionsConfig, flow::FlowArgs};
 use crate::{
     model::features::FeatureSet,
     rolls::Transition,
     strategy::{Declared, Series},
 };
-
-use super::{ModelOptionsConfig, flow::FlowArgs};
 
 pub(super) const FLOW: Declared<FlowArgs> = Declared::new("flow");
 

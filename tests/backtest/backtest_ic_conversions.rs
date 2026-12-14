@@ -54,7 +54,7 @@ fn converted_run(
     let mut backtest = ic::backtest(&catalog);
     backtest.balance = Money::from(balance);
     backtest.commission = commission;
-    backtest.ticks = vec![TickSeries {
+    backtest.requirements.ticks = vec![TickSeries {
         data: NautilusDataType::QuoteTick,
         instrument_id: InstrumentId::from(id),
     }];

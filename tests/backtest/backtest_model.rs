@@ -13,7 +13,7 @@ use std::{any::Any, cell::RefCell, path::Path, rc::Rc};
 use barents::{
     model::{
         config::{Level, Margins, ModelConfig, SideMargin},
-        dataset::DatasetRow,
+        dataset::{DatasetRow, ReplaySpan},
         decide::DecisionRule,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
         projection::SideProjection,
@@ -139,7 +139,20 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let holdout = t - HELD_OUT;
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
+            .spawn(|| {
+                let start = t - primary.window;
+                replay_of(
+                    &catalog,
+                    features(),
+                    &config,
+                    ReplaySpan {
+                        start,
+                        deciding_from: start,
+                        end: t,
+                    },
+                )
+                .unwrap()
+            })
             .join()
             .unwrap()
     });
@@ -229,7 +242,20 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let holdout = t - HELD_OUT;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
+            .spawn(|| {
+                let start = t - primary.window;
+                replay_of(
+                    &catalog,
+                    features(),
+                    &config,
+                    ReplaySpan {
+                        start,
+                        deciding_from: start,
+                        end: t,
+                    },
+                )
+                .unwrap()
+            })
             .join()
             .unwrap()
     })
@@ -376,7 +402,18 @@ fn minute_decisions_label_and_submit_brackets_on_completed_quarter_hours() {
     );
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, from, to))
+            .spawn(|| {
+                replay_of(
+                    &catalog,
+                    features(),
+                    &config,
+                    ReplaySpan {
+                        start: from,
+                        deciding_from: from,
+                        end: to,
+                    },
+                )
+            })
             .join()
             .unwrap()
             .unwrap()
@@ -465,7 +502,18 @@ fn overlapping_decisions_settle_independently_but_executable_entries_wait_until_
     );
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, from, to))
+            .spawn(|| {
+                replay_of(
+                    &catalog,
+                    features(),
+                    &config,
+                    ReplaySpan {
+                        start: from,
+                        deciding_from: from,
+                        end: to,
+                    },
+                )
+            })
             .join()
             .unwrap()
             .unwrap()
@@ -523,7 +571,18 @@ fn a_model_strategy_realizes_per_trade_the_pnl_its_dataset_row_recorded() {
     let decision = |hour: &str| UnixNanos::from(ic::at(&format!("{hour}:00:00.010")));
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &hand_worked(Side::Long), from, to))
+            .spawn(|| {
+                replay_of(
+                    &catalog,
+                    features(),
+                    &hand_worked(Side::Long),
+                    ReplaySpan {
+                        start: from,
+                        deciding_from: from,
+                        end: to,
+                    },
+                )
+            })
             .join()
             .unwrap()
             .unwrap()

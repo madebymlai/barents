@@ -7,12 +7,9 @@
 //! quotes, the ask 620.65). At 17:00 the time alert sells 10 at 624.90 (on quotes, the bid
 //! 624.85). The trades from 624.01 to 624.90 touch neither exit.
 
-use barents::{
-    backtest::Backtest,
-    strategy::{
-        DataConfig, Series,
-        ema::{EmaCross, EmaCrossConfig},
-    },
+use barents::strategy::{
+    DataConfig, Series,
+    ema::{EmaCross, EmaCrossConfig},
 };
 use jiff::Timestamp;
 use nautilus_core::UnixNanos;
@@ -85,10 +82,8 @@ fn ema_on_last_bars() -> EmaCross {
 fn the_ema_trades_on_last_bars_built_from_trades_alone() {
     let levels = trades::TIME_EXIT;
     let catalog = trades_catalog(&levels);
-    let backtest = Backtest {
-        bar_types: vec![last_bars()],
-        ..trades::backtest(catalog.path(), trades::start(), &levels, "0 EUR")
-    };
+    let mut backtest = trades::backtest(catalog.path(), trades::start(), &levels, "0 EUR");
+    backtest.requirements.bar_types = vec![last_bars()];
 
     let result = backtest.run(ema_on_last_bars()).unwrap().result;
 

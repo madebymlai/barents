@@ -16,6 +16,7 @@ use std::{path::Path, thread};
 use barents::{
     model::{
         config::ModelConfig,
+        dataset::ReplaySpan,
         targets::{DEFAULT_ATR, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{AtrArgs, orders::EntryRisk},
@@ -54,7 +55,17 @@ fn rows_of(config: &ModelConfig, from: Timestamp, to: Timestamp) -> Vec<TargetRo
 
     thread::spawn(move || {
         let catalog = ic::catalog_of(hand_worked_quotes(), ic::at("08:00:00"), ic::at("13:00:00"));
-        replay_of(&catalog, features(), &config, from, to).unwrap()
+        replay_of(
+            &catalog,
+            features(),
+            &config,
+            ReplaySpan {
+                start: from,
+                deciding_from: from,
+                end: to,
+            },
+        )
+        .unwrap()
     })
     .join()
     .unwrap()

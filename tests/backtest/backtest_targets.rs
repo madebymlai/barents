@@ -438,13 +438,13 @@ fn gold_quotes(
 fn gold_backtest(catalog: PathBuf) -> Backtest {
     Backtest {
         catalog,
-        bar_types: vec![],
-        ticks: vec![TickSeries {
-            data: NautilusDataType::QuoteTick,
-            instrument_id: InstrumentId::from(ic::INSTRUMENT_ID),
-        }],
-        custom: vec![],
-        options: vec![],
+        requirements: DataRequirements {
+            ticks: vec![TickSeries {
+                data: NautilusDataType::QuoteTick,
+                instrument_id: InstrumentId::from(ic::INSTRUMENT_ID),
+            }],
+            ..Default::default()
+        },
         start: ic::at("08:30:00"),
         end: ic::at("12:30:00"),
         commission: Commission::Rate(Decimal::new(3, 5)),
@@ -965,8 +965,10 @@ fn btc_catalog(bar: impl Fn(Timestamp) -> Bar) -> tempfile::TempDir {
 fn btc_backtest(catalog: &tempfile::TempDir) -> Backtest {
     Backtest {
         catalog: catalog.path().to_path_buf(),
-        bar_types: vec![BarType::from(BTC_MINUTE)],
-        ticks: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(BTC_MINUTE)],
+            ..Default::default()
+        },
         commission: Commission::Rate(Decimal::new(5, 4)),
         pairs: vec![],
         balance: Money::from("10000000 USDT"),
@@ -1106,8 +1108,10 @@ fn inverse_run() -> (tempfile::TempDir, Backtest) {
         .unwrap();
     let backtest = Backtest {
         catalog: dir.path().to_path_buf(),
-        bar_types: vec![BarType::from(INVERSE_MINUTE)],
-        ticks: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![BarType::from(INVERSE_MINUTE)],
+            ..Default::default()
+        },
         commission: Commission::Rate(Decimal::new(5, 4)),
         pairs: vec![],
         balance: Money::from("10 BTC"),
@@ -1305,11 +1309,13 @@ fn btc_trades_catalog() -> tempfile::TempDir {
 fn targets_an_atr_of_cadence_bars_of_trades_away_are_the_outcomes_worked_out_by_hand() {
     let catalog = btc_trades_catalog();
     let backtest = Backtest {
-        bar_types: vec![],
-        ticks: vec![TickSeries {
-            data: NautilusDataType::TradeTick,
-            instrument_id: InstrumentId::from(BTC),
-        }],
+        requirements: DataRequirements {
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(BTC),
+            }],
+            ..Default::default()
+        },
         end: ic::at("10:50:00"),
         ..btc_backtest(&catalog)
     };
@@ -1340,8 +1346,10 @@ fn targets_on_last_bars_of_trades_are_those_on_the_trades() {
     let catalog = btc_trades_catalog();
     let hour_last = BarType::from("BTC-USDT-SWAP.OKX-1-HOUR-LAST-INTERNAL");
     let backtest = Backtest {
-        bar_types: vec![hour_last],
-        ticks: vec![],
+        requirements: DataRequirements {
+            bar_types: vec![hour_last],
+            ..Default::default()
+        },
         end: ic::at("10:50:00"),
         ..btc_backtest(&catalog)
     };

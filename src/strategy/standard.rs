@@ -30,7 +30,7 @@ use super::{
 use crate::{
     model::{
         blueprint::ModelBlueprint,
-        config::{ModelConfig, ModelSection},
+        config::{Level, ModelConfig, ModelSection},
         features::FeatureSet,
     },
     option_series::{OptionProduct, OptionSeries},
@@ -97,17 +97,30 @@ pub trait Part: DeserializeOwned + Debug + Clone {
     }
     /// Returns the series the strategy reads for `config`, which `[data] series` lists.
     ///
-    /// Asked only for a config with `INSTRUMENTS` instruments, no repeated series and every
-    /// indicator built.
+    /// Asked only when `TAKES_MODEL` is false, for a config with `INSTRUMENTS` instruments, no
+    /// repeated series and every indicator built. A strategy trading on a model (`TAKES_MODEL` is
+    /// true) leaves `reads` at its default: validation derives its series from `Part::features` and
+    /// the target's ATR (`model::reads`).
     ///
     /// # Errors
     ///
     /// Returns an error if the strategy cannot read `config`. With several errors, it is a
     /// `ConfigError::Multiple` of the strategy's own errors, each under its field.
-    fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>>;
+    fn reads(_config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+        Err(ConfigError::invalid_value(
+            "data.series",
+            "a strategy trading on no model must implement `Part::reads`",
+        ))
+    }
     /// Pushes every violation of the strategy's own rules in `config` onto `errors`, each under its
     /// field.
     fn validate(_config: &StandardConfig<Self>, _errors: &mut ConfigErrorCollector) {}
+}
+
+enum ModelValidation {
+    Plain,
+    Model(Rc<FeatureSet>),
+    SkipSeries,
 }
 
 impl<P: Part> StandardConfig<P> {
@@ -135,8 +148,10 @@ impl<P: Part> StandardConfig<P> {
         self.data.validate(&mut errors);
         self.indicators.validate(P::INDICATORS, &mut errors);
         self.trade.validate(P::INSTRUMENTS, &mut errors);
-        if self.validate_model(&mut errors) {
-            self.validate_series(&mut errors);
+        match self.validate_model(&mut errors) {
+            ModelValidation::Plain => self.validate_series(None, &mut errors),
+            ModelValidation::Model(features) => self.validate_series(Some(&features), &mut errors),
+            ModelValidation::SkipSeries => {}
         }
         P::validate(self, &mut errors);
         errors.into_result()
@@ -151,16 +166,19 @@ impl<P: Part> StandardConfig<P> {
     /// Pushes onto `errors` the part's errors in reading the config.
     ///
     /// Otherwise pushes each series listed but not read, and each series read but not listed.
-    fn validate_series(&self, errors: &mut ConfigErrorCollector) {
+    fn validate_series(&self, features: Option<&FeatureSet>, errors: &mut ConfigErrorCollector) {
         if !self.can_read() {
             return;
         }
-        let read = match P::reads(self) {
-            Ok(read) => read,
-            Err(e) => {
-                errors.push(e);
-                return;
-            }
+        let read = match features {
+            Some(features) => crate::model::reads(features, self),
+            None => match P::reads(self) {
+                Ok(read) => read,
+                Err(e) => {
+                    errors.push(e);
+                    return;
+                }
+            },
         };
         let listed = &self.data.series;
         for (i, series) in listed.iter().enumerate() {
@@ -181,13 +199,13 @@ impl<P: Part> StandardConfig<P> {
         }
     }
 
-    fn validate_model(&self, errors: &mut ConfigErrorCollector) -> bool {
+    fn validate_model(&self, errors: &mut ConfigErrorCollector) -> ModelValidation {
         if !P::TAKES_MODEL {
-            return true;
+            return ModelValidation::Plain;
         }
         let Some(model) = &self.model else {
             errors.push(ConfigError::missing_field("model"));
-            return false;
+            return ModelValidation::SkipSeries;
         };
         errors.check(
             self.base.strategy_id.is_some(),
@@ -204,21 +222,33 @@ impl<P: Part> StandardConfig<P> {
         }
 
         if !self.can_read() {
-            return true;
+            return ModelValidation::SkipSeries;
         }
 
         match P::features(self) {
-            Ok(Some(_)) => true,
+            Ok(Some(features)) => {
+                let unread = features.only(Level::Meta);
+                if model.meta.is_none() && !unread.is_empty() {
+                    errors.push(ConfigError::invalid_value(
+                        "model",
+                        format!(
+                            "the features {unread:?} are declared for the meta alone \
+                             (`Declared::meta`), and the model has no [model.meta] to read them"
+                        ),
+                    ));
+                }
+                ModelValidation::Model(features)
+            }
             Ok(None) => {
                 errors.push(ConfigError::invalid_value(
                     "model",
                     "a strategy trading on a model (`Part::TAKES_MODEL`) must build its features in `Part::features`",
                 ));
-                false
+                ModelValidation::SkipSeries
             }
             Err(e) => {
                 errors.push(e);
-                false
+                ModelValidation::SkipSeries
             }
         }
     }
@@ -960,45 +990,11 @@ impl TradeConfig {
 
 /// An instrument traded, by its id alone.
 ///
-/// A trade is sized at a stake of `[trade] risk`, or by the strategy itself. A `trade_size` is
-/// refused as it is read (`TradedFields`).
+/// A trade is sized at a stake of `[trade] risk`, or by the strategy itself.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "TradedFields")]
+#[serde(deny_unknown_fields)]
 pub struct TradedInstrument {
     pub instrument_id: InstrumentId,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TradedFields {
-    instrument_id: InstrumentId,
-    trade_size: Option<TradeSize>,
-}
-
-impl From<TradedFields> for TradedInstrument {
-    fn from(fields: TradedFields) -> Self {
-        let TradedFields {
-            instrument_id,
-            trade_size: None,
-        } = fields;
-        Self { instrument_id }
-    }
-}
-
-/// A size of an instrument traded, which no value can be.
-///
-/// Any is refused, pointing to `[trade] risk`. So an old config is migrated knowingly rather than
-/// refused as an unknown key.
-enum TradeSize {}
-
-impl<'de> Deserialize<'de> for TradeSize {
-    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
-        Err(de::Error::custom(
-            "an instrument traded has no `trade_size`: every trade is sized at the strategy's \
-             stake, `[trade] risk`, the fraction of equity a trade risks, such as \"0.5%\", \
-             times the multiple the strategy picks",
-        ))
-    }
 }
 
 impl<'de, P: Part> Deserialize<'de> for StandardConfig<P> {
@@ -1348,7 +1344,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_trade_size_is_refused_at_its_field_pointing_to_the_risk() {
+    fn a_trade_size_is_refused_as_an_unknown_field() {
         let toml = TOML.replace(
             "{ instrument_id = \"ESM24.CME\" }",
             "{ instrument_id = \"ESM24.CME\", trade_size = \"2\" }",
@@ -1358,9 +1354,10 @@ mod tests {
         let err = err
             .downcast_ref::<toml::de::Error>()
             .unwrap_or_else(|| panic!("not refused as read: {err}"));
-        let at = err.span().unwrap();
-        assert!(toml[..at.start].ends_with("trade_size = "), "{err}");
-        assert!(err.message().contains("risk"), "{err}");
+        assert!(
+            err.message().contains("unknown field") && err.message().contains("trade_size"),
+            "{err}"
+        );
     }
 
     #[rstest]
@@ -2461,11 +2458,11 @@ mod tests {
             model::{
                 blueprint::ModelBlueprint,
                 decide::DecisionRule,
-                features::{FeatureSet, testing::last_mid},
+                features::FeatureSet,
                 learner::LearnerConfig,
                 targets::{BracketSpec, Distance, Target},
             },
-            strategy::AtrArgs,
+            strategy::{AtrArgs, Declared, EmaArgs},
         };
 
         #[derive(Debug, Clone, Deserialize)]
@@ -2484,14 +2481,15 @@ mod tests {
             }
 
             fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
-                let features = last_mid(config.trade.instruments[0].instrument_id)
+                let features = FeatureSet::builder()
+                    .feature(
+                        &config.data.series,
+                        crate::model::features::testing::MID,
+                        &crate::model::features::testing::tables(),
+                    )
                     .build()
                     .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
                 Ok(Some(features))
-            }
-
-            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-                Ok(config.data.series.clone())
             }
         }
 
@@ -2767,10 +2765,6 @@ mod tests {
                         ..Default::default()
                     }
                 }
-
-                fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-                    Ok(config.data.series.clone())
-                }
             }
 
             let load_err = StandardConfig::<WithoutFeatures>::load(TOML).unwrap_err();
@@ -2812,6 +2806,120 @@ mod tests {
                 blueprint.fingerprint().unwrap(),
                 expected.fingerprint().unwrap()
             );
+        }
+
+        #[rstest]
+        fn validate_calls_features_once_for_a_model_part() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            #[derive(Debug, Clone, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Counted {}
+
+            impl Part for Counted {
+                const INSTRUMENTS: usize = 1;
+                const TAKES_MODEL: bool = true;
+
+                fn default_base() -> StrategyConfig {
+                    StrategyConfig {
+                        strategy_id: Some(StrategyId::from("COUNTED-001")),
+                        ..Default::default()
+                    }
+                }
+
+                fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                    let features = FeatureSet::builder()
+                        .feature(
+                            &config.data.series,
+                            crate::model::features::testing::MID,
+                            &crate::model::features::testing::tables(),
+                        )
+                        .build()
+                        .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
+                    Ok(Some(features))
+                }
+            }
+
+            CALLS.store(0, Ordering::Relaxed);
+            let _ = StandardConfig::<Counted>::load(TOML).unwrap();
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        }
+
+        #[rstest]
+        fn a_meta_only_feature_without_model_meta_is_refused_at_load_and_validate() {
+            const META_MID: Declared<EmaArgs> = Declared::new("meta_mid").meta();
+
+            #[derive(Debug, Clone, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct MetaOnly {}
+
+            impl Part for MetaOnly {
+                const INSTRUMENTS: usize = 1;
+                const TAKES_MODEL: bool = true;
+
+                fn default_base() -> StrategyConfig {
+                    StrategyConfig {
+                        strategy_id: Some(StrategyId::from("META_ONLY-001")),
+                        ..Default::default()
+                    }
+                }
+
+                fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                    let tables: IndicatorsConfig =
+                        toml::from_str(r#"meta_mid = { period = 1, price_type = "MID" }"#).unwrap();
+                    let features = FeatureSet::builder()
+                        .feature(&config.data.series, META_MID, &tables)
+                        .build()
+                        .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
+                    Ok(Some(features))
+                }
+            }
+
+            let load_err = StandardConfig::<MetaOnly>::load(TOML).unwrap_err();
+            assert_eq!(fields_of(&load_err), ["model"]);
+            assert!(load_err.to_string().contains("meta_mid"), "{load_err}");
+
+            let unvalidated: StandardConfig<MetaOnly> = toml::from_str(TOML).unwrap();
+            let validate_err: anyhow::Error = unvalidated.validate().unwrap_err().into();
+            assert_eq!(fields_of(&validate_err), ["model"]);
+            assert!(
+                validate_err.to_string().contains("meta_mid"),
+                "{validate_err}"
+            );
+        }
+
+        #[rstest]
+        fn a_non_model_part_without_reads_is_refused_at_load() {
+            #[derive(Debug, Clone, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WithoutReads {}
+
+            impl Part for WithoutReads {
+                const INSTRUMENTS: usize = 1;
+
+                fn default_base() -> StrategyConfig {
+                    StrategyConfig {
+                        strategy_id: Some(StrategyId::from("NO_READS-001")),
+                        ..Default::default()
+                    }
+                }
+            }
+
+            let toml = r#"
+                [data]
+                series = [{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }]
+                warmup = "1h"
+
+                [trade]
+                instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+                risk = "0.5%"
+            "#;
+            let err = StandardConfig::<WithoutReads>::load(toml).unwrap_err();
+            assert_eq!(fields_of(&err), ["data.series"]);
+            assert!(err.to_string().contains("Part::reads"), "{err}");
         }
     }
 }

@@ -192,14 +192,12 @@ fn model_config() -> String {
 fn rows() -> Vec<TargetRow> {
     let config = ModelEmaConfig::load(&model_config()).unwrap();
     let catalog = catalog(ic::at("09:30:00"));
-    let requirements = config.data_requirements();
+    let mut requirements = config.data_requirements();
+    requirements.warmup = jiff::SignedDuration::ZERO;
     let venue = config.model().dataset;
     let backtest = Backtest {
         catalog: catalog.path().to_path_buf(),
-        bar_types: requirements.bar_types,
-        ticks: requirements.ticks,
-        custom: requirements.custom,
-        options: vec![],
+        requirements,
         start: ic::at("08:00:00"),
         end: ic::at("13:00:00"),
         commission: venue.commission,

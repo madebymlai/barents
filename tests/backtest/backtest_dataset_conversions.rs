@@ -98,11 +98,11 @@ fn rows() -> Vec<TargetRow> {
         ic::pair(ic::EURUSD, Currency::EUR(), Currency::USD(), 5),
         eurusd_quotes(),
     );
-    let requirements = config.data_requirements();
+    let mut requirements = config.data_requirements();
+    requirements.warmup = jiff::SignedDuration::ZERO;
     let venue = config.model().dataset;
     let backtest = Backtest {
-        bar_types: requirements.bar_types,
-        ticks: requirements.ticks,
+        requirements,
         start: ic::at("08:00:00"),
         end: ic::at("13:00:00"),
         commission: venue.commission,

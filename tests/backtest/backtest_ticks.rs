@@ -6,7 +6,10 @@
 
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
-use barents::{backtest::Backtest, strategy::requirements::TickSeries};
+use barents::{
+    backtest::Backtest,
+    strategy::requirements::{DataRequirements, TickSeries},
+};
 use nautilus_common::actor::DataActor;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -99,8 +102,10 @@ fn run(catalog: &tempfile::TempDir, ticks: Vec<TickSeries>) -> Vec<Got> {
         got: Rc::clone(&got),
     };
     let backtest = Backtest {
-        bar_types: vec![],
-        ticks,
+        requirements: DataRequirements {
+            ticks,
+            ..Default::default()
+        },
         ..ic::backtest(catalog)
     };
     backtest.run(probe).unwrap();

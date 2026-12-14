@@ -135,14 +135,14 @@ fn on_a_hedging_venue_overlapping_trades_are_two_positions_each_closed_by_its_ho
     let end = trades::end(&LEVELS);
     let catalog = ic::catalog_of(quotes, trades::at("09:00"), end);
     let bar_type = BarType::from(ic::HOUR_BARS);
-    let backtest = Backtest {
+    let mut backtest = Backtest {
         start: trades::start(),
         end,
         balance: Money::from("10000 USD"),
         commission: Commission::PerOrder(Money::from("0 USD")),
-        bar_types: vec![bar_type],
         ..ic::backtest(&catalog)
     };
+    backtest.requirements.bar_types = vec![bar_type];
 
     let result = backtest
         .run(OverlappingBrackets::new(bar_type, instrument_id))
@@ -253,22 +253,21 @@ fn a_plain_backtest_warms_up_before_start_and_suppresses_warmup_crosses() {
     assert!(stdout.contains("10009.00 USD"), "{stdout}");
     assert!(!stdout.contains("Max Loser: -11"), "{stdout}");
 
-    // Direct API check: `run_after_warmup` with `EmaCross::backtest` matches and trims returns.
+    // Direct API check: `Backtest::run` with `requirements.warmup` and `EmaCross::backtest`
+    // matches and trims returns.
     let mut ema_config = common::ema_config(1, 2, Some(common::session()));
     ema_config.data.series = vec![Series::Bars(BarType::from(ic::HOUR_BARS))];
     ema_config.trade.instruments[0].instrument_id = instrument_id;
-    let backtest = Backtest {
+    let mut backtest = Backtest {
         start,
         end,
         balance: Money::from("10000 USD"),
         commission: Commission::PerOrder(Money::from("0 USD")),
         ..ic::backtest(&catalog)
     };
+    backtest.requirements.warmup = SignedDuration::from_mins(210);
     let outcome = backtest
-        .run_after_warmup(
-            EmaCross::backtest(ema_config, start).unwrap(),
-            SignedDuration::from_mins(210),
-        )
+        .run(EmaCross::backtest(ema_config, start).unwrap())
         .unwrap();
     assert_eq!(outcome.result.total_orders, 4);
     assert_eq!(outcome.result.total_positions, 1);

@@ -84,10 +84,9 @@ fn catalog() -> TempDir {
 }
 
 fn backtest(catalog: &TempDir) -> Backtest {
-    Backtest {
-        custom: vec![declared()],
-        ..ic::backtest(catalog)
-    }
+    let mut backtest = ic::backtest(catalog);
+    backtest.requirements.custom = vec![declared()];
+    backtest
 }
 
 fn value(data: &CustomData) -> f64 {
@@ -140,7 +139,7 @@ fn got_through_subscriptions(backtest: Backtest) -> Vec<Got> {
         let got = Rc::new(RefCell::new(Vec::new()));
         let probe = Subscribed {
             core: core(),
-            subscriptions: Subscriptions::new(vec![], vec![], backtest.custom.clone()),
+            subscriptions: Subscriptions::new(vec![], vec![], backtest.requirements.custom.clone()),
             got: Rc::clone(&got),
         };
         backtest.run(probe).unwrap();

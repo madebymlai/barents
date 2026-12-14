@@ -1519,10 +1519,11 @@ fn replayed(dir: &Path, requirements: &DataRequirements, start: u64, end: u64) -
         };
         let backtest = Backtest {
             catalog: dir,
-            bar_types: requirements.bar_types.clone(),
-            ticks: requirements.ticks.clone(),
-            custom: vec![],
-            options: vec![],
+            requirements: DataRequirements {
+                bar_types: requirements.bar_types.clone(),
+                ticks: requirements.ticks.clone(),
+                ..Default::default()
+            },
             start: at(start),
             end: at(end),
             commission: Commission::PerOrder(Money::from("0 USD")),

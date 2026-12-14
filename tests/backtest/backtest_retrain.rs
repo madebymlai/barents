@@ -82,8 +82,8 @@ fn trained(catalog: &TempDir, models: &Path) {
         .unwrap();
     let (first, last) = dataset::days(start, end);
     dataset
-        .build(first, last, |from, to| {
-            replay_of(catalog, features(), &config_daily(), from, to)
+        .build(first, last, |span| {
+            replay_of(catalog, features(), &config_daily(), span)
         })
         .unwrap();
 

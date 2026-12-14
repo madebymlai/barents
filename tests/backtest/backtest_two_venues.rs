@@ -82,7 +82,10 @@ fn golds_book_from_xcec_and_a_trade_on_ic_each_venue_with_its_account() {
     let catalog = ic::catalog();
     xcec::store(catalog.path());
     let mut backtest = ic::backtest(&catalog);
-    backtest.bar_types.push(BarType::from(xcec::MINUTE_BARS));
+    backtest
+        .requirements
+        .bar_types
+        .push(BarType::from(xcec::MINUTE_BARS));
     let record = Rc::new(RefCell::new(Record::default()));
     let reader = BookReader {
         core: StrategyCore::new(StrategyConfig {

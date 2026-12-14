@@ -513,10 +513,10 @@ fn traded(catalog: &TempDir, models: PathBuf) -> (usize, usize) {
 
 fn traded_from(catalog: &TempDir, models: PathBuf, start: Timestamp) -> (usize, usize) {
     let config = ModelEmaConfig::load(CONFIG).unwrap();
-    let requirements = config.data_requirements();
+    let mut requirements = config.data_requirements();
+    requirements.warmup = SignedDuration::ZERO;
     let backtest = Backtest {
-        bar_types: requirements.bar_types,
-        ticks: requirements.ticks,
+        requirements,
         start,
         end: t() + SignedDuration::from_hours(3),
         pairs: vec![],

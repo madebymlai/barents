@@ -21,7 +21,7 @@ use barents::{
             Level, LevelConfig, Margins, MetaConfig, MetaLabel, ModelConfig, PrimaryConfig,
             PrimaryLabel, SideMargin,
         },
-        dataset::DatasetVenue,
+        dataset::{DatasetVenue, ReplaySpan},
         decide::{self, DecisionRule, FeatureRow},
         features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
@@ -365,10 +365,7 @@ pub(crate) fn venue() -> DatasetVenue {
 pub(crate) fn backtest(catalog: &Path, from: Timestamp, to: Timestamp) -> Backtest {
     Backtest {
         catalog: catalog.to_path_buf(),
-        bar_types: vec![],
-        ticks: requirements().ticks,
-        custom: vec![],
-        options: vec![],
+        requirements: requirements(),
         start: from,
         end: to,
         commission: venue().commission,
@@ -381,27 +378,24 @@ pub(crate) fn backtest(catalog: &Path, from: Timestamp, to: Timestamp) -> Backte
 
 pub(crate) fn replay(
     catalog: &tempfile::TempDir,
-    from: Timestamp,
-    to: Timestamp,
+    span: ReplaySpan,
 ) -> anyhow::Result<Vec<TargetRow>> {
-    replay_on(catalog, features(), from, to)
+    replay_on(catalog, features(), span)
 }
 
 pub(crate) fn replay_on(
     catalog: &tempfile::TempDir,
     features: Rc<FeatureSet>,
-    from: Timestamp,
-    to: Timestamp,
+    span: ReplaySpan,
 ) -> anyhow::Result<Vec<TargetRow>> {
-    replay_of(catalog, features, &config(), from, to)
+    replay_of(catalog, features, &config(), span)
 }
 
 pub(crate) fn replay_of(
     catalog: &tempfile::TempDir,
     features: Rc<FeatureSet>,
     config: &ModelConfig,
-    from: Timestamp,
-    to: Timestamp,
+    span: ReplaySpan,
 ) -> anyhow::Result<Vec<TargetRow>> {
     let rows = SettledRows::default();
     let (probe, _) = probe(
@@ -409,10 +403,10 @@ pub(crate) fn replay_of(
         config,
         &Mode::Dataset {
             rows: rows.clone(),
-            deciding_from: Timestamp::UNIX_EPOCH,
+            deciding_from: span.deciding_from,
         },
     );
-    backtest(catalog.path(), from, to).run_dataset(probe)?;
+    backtest(catalog.path(), span.start, span.end).run_dataset(probe)?;
     rows.take()
 }
 

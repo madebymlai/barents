@@ -41,10 +41,10 @@ use nautilus_trading::{
 use serde::Deserialize;
 
 use crate::{
-    model::{self, decide, features::FeatureSet, handle::ModelHandle},
+    model::{decide, features::FeatureSet, handle::ModelHandle},
     strategy::{
-        Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
-        orders, risk::Stake, warmup::Warmup,
+        Declaration, Mode, Part, Runnable, StandardConfig, Visitor, conversions::Rates, orders,
+        risk::Stake, warmup::Warmup,
     },
 };
 
@@ -87,11 +87,6 @@ impl Part for ModelEmaParams {
         features::features(config)
             .map(Some)
             .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
-    }
-
-    /// Returns what the features and the target's ATR read (`model::reads`).
-    fn reads(config: &ModelEmaConfig) -> ConfigResult<Vec<Series>> {
-        model::reads(config)
     }
 }
 

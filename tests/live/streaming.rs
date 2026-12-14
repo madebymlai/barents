@@ -36,16 +36,9 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use barents::{
-    backtest::Backtest,
     live::{self, Recording},
-    model::{
-        dataset,
-        handle::{Mode, SettledRows},
-    },
-    strategy::{
-        Runnable,
-        model_ema::{ModelEma, ModelEmaConfig},
-    },
+    model::dataset,
+    strategy::model_ema::{ModelEma, ModelEmaConfig},
 };
 use jiff::Timestamp;
 use nautilus_common::{
@@ -335,30 +328,8 @@ fn streamed_dataset() {
         .dataset(&catalog)
         .unwrap();
     let built = dataset
-        .build(first, last, |from, to| {
-            let requirements = config.data_requirements();
-            let rows = SettledRows::default();
-            let mode = Mode::Dataset {
-                rows: rows.clone(),
-                deciding_from: from + dataset.warmup(),
-            };
-            let venue = config.model().dataset;
-            Backtest {
-                catalog: catalog.clone(),
-                bar_types: requirements.bar_types,
-                ticks: requirements.ticks,
-                custom: vec![],
-                options: vec![],
-                start: from,
-                end: to,
-                commission: venue.commission,
-                latency: venue.latency,
-                pairs: vec![],
-                balance: venue.balance,
-                logging: LoggerConfig::default(),
-            }
-            .run_dataset(ModelEma::new(config.clone(), mode)?)?;
-            rows.take()
+        .build(first, last, |span| {
+            dataset::replay::<ModelEma>(&catalog, &config, span, LoggerConfig::default())
         })
         .unwrap();
 
