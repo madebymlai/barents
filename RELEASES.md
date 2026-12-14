@@ -29,6 +29,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `model::decide` freshness to count cached bars of the traded instrument when no feature or tick series updates it
 - Fixed Databento definition requests during catalog fills to align to UTC midnight with a five-weekday lookback within each dataset's range
 - Fixed `ctrader` and `lse` clients to verify live session readiness on `connect`, roll back partial starts and wait for recovering sessions
 - Fixed dataset replays (`Mode::Dataset`) to suppress target brackets before `deciding_from` via `Warmup::backtest`

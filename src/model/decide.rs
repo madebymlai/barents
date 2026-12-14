@@ -21,10 +21,11 @@
 //! is logged at debug.
 //!
 //! The market data is the quotes, trades, bars, depth and deltas of the traded instrument that a
-//! feature or the event filter reads (`FeatureSet::last_update`), plus its last quote and trade in
-//! the cache. There is no calendar of sessions. The quotes added by `StandardConfig::data_requirements` count when no
-//! series reads the traded instrument. Other instruments and custom data do not count. The node
-//! builds no time bar for a period without data (`warmup::data_engine_config`), so a bar is data.
+//! feature or the event filter reads (`FeatureSet::last_update`), plus its last quote, trade and
+//! bar in the cache. There is no calendar of sessions. The quotes added by
+//! `StandardConfig::data_requirements` count when no series reads the traded instrument. Other
+//! instruments and custom data do not count. The node builds no time bar for a period without data
+//! (`warmup::data_engine_config`), so a bar is data.
 //!
 //! A fresh decision that is no event gives none either (`FeatureSet::event`): a cold event filter,
 //! or one that marks no event, gives no row, targets or trade, and is logged at debug. The filter
@@ -51,6 +52,7 @@ use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     custom_data,
     data::{CustomData, CustomDataTrait, DataType},
+    enums::AggregationSource,
     identifiers::{InstrumentId, StrategyId},
 };
 use nautilus_trading::strategy::{Strategy, StrategyNative};
@@ -240,11 +242,18 @@ where
     let cache = strategy.cache();
     let quoted = cache.quote(&instrument_id).map(|quote| quote.ts_init);
     let traded = cache.trade(&instrument_id).map(|trade| trade.ts_init);
+    let barred = [AggregationSource::External, AggregationSource::Internal]
+        .into_iter()
+        .flat_map(|source| cache.bar_types(Some(&instrument_id), None, source))
+        .filter_map(|bar_type| cache.bar(&bar_type))
+        .map(|bar| bar.ts_init)
+        .max();
 
     if features
         .last_update(instrument_id)
         .max(quoted)
         .max(traded)
+        .max(barred)
         .is_none_or(|last| last <= previous)
     {
         log::debug!(
@@ -310,7 +319,7 @@ mod tests {
     };
     use nautilus_core::{UUID4, datetime::NANOSECONDS_IN_MILLISECOND};
     use nautilus_model::{
-        data::{QuoteTick, TradeTick},
+        data::{Bar, BarType, QuoteTick, TradeTick},
         enums::AggressorSide,
         identifiers::{InstrumentId, TradeId, TraderId},
         types::{Price, Quantity},
@@ -730,6 +739,51 @@ mod tests {
                 UnixNanos::from(NOW - SECOND),
                 UnixNanos::from(NOW - SECOND),
             ))
+            .unwrap();
+
+        assert!(decide(&probe, &fired(NOW), &features, every(15), aud()).is_some());
+    }
+
+    #[rstest]
+    #[case::external("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL")]
+    #[case::internal("AUD/USD.SIM-1-HOUR-LAST-INTERNAL")]
+    fn a_bar_of_the_traded_instrument_in_the_cache_makes_the_decision_fresh(
+        #[case] bar_type: &str,
+    ) {
+        let (probe, _clock) = registered(NOW);
+        let features = FeatureSet::builder()
+            .feature(&[Series::quotes(InstrumentId::from(GBP))], MID, &tables())
+            .build()
+            .unwrap();
+        features
+            .handle_quote(&quote_of(GBP, 1.3, NOW - 16 * 60 * SECOND))
+            .unwrap();
+        let bar = |ts| {
+            Bar::new(
+                BarType::from(bar_type),
+                Price::from("0.70000"),
+                Price::from("0.70000"),
+                Price::from("0.70000"),
+                Price::from("0.70000"),
+                Quantity::from(1),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            )
+        };
+        probe
+            .cache_rc()
+            .borrow_mut()
+            .add_bar(bar(PREVIOUS))
+            .unwrap();
+        assert_eq!(
+            decide(&probe, &fired(NOW), &features, every(15), aud()),
+            None
+        );
+
+        probe
+            .cache_rc()
+            .borrow_mut()
+            .add_bar(bar(NOW - SECOND))
             .unwrap();
 
         assert!(decide(&probe, &fired(NOW), &features, every(15), aud()).is_some());
