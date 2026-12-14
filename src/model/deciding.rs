@@ -775,7 +775,6 @@ mod tests {
     #[rstest]
     fn a_one_sided_pair_in_hand_expects_its_level_line_and_no_side_call() {
         let primary = LoadedPrimary::OneSide {
-            side: Side::Short,
             margin: SideMargin::AtLeast(R::new(0.0)),
             model: LoadedModel::new(
                 predicting(3, 0.5),
@@ -834,7 +833,6 @@ mod tests {
     #[rstest]
     fn a_one_sided_pairs_baseline_is_its_models() {
         let primary = LoadedPrimary::OneSide {
-            side: Side::Short,
             margin: SideMargin::Any,
             model: LoadedModel::new(predicting(3, 0.5), super::testing::AS_PREDICTED, -0.125),
             projection: SideProjection::new(

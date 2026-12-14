@@ -133,7 +133,6 @@ pub struct PrimaryLevel {
 pub enum PrimaryRule {
     /// Trades one side, projecting that side's payoff features.
     OneSide {
-        side: Side,
         margin: SideMargin,
         projection: SideProjection,
     },
@@ -197,7 +196,6 @@ pub struct ModelSet {
 pub enum LoadedPrimary {
     /// One side: its model of the side's R, calibrated by its level line.
     OneSide {
-        side: Side,
         margin: SideMargin,
         model: LoadedModel,
         projection: SideProjection,
@@ -583,7 +581,6 @@ impl ModelStore {
         let primary = PrimaryLevel {
             rule: match config.primary.margins() {
                 Margins::One { side, margin } => PrimaryRule::OneSide {
-                    side,
                     margin,
                     projection: SideProjection::new(primary_features, side, &payoff),
                 },
@@ -724,13 +721,13 @@ impl ModelStore {
                 Some(*calibration)
             }
             (
-                PrimaryRule::OneSide { side, .. },
+                PrimaryRule::OneSide { projection, .. },
                 StoredPrimary::OneSide {
                     side: stored_side,
                     model,
                 },
-            ) if side == stored_side => {
-                write_side(&primary_dir, *side, model)?;
+            ) if projection.side() == *stored_side => {
+                write_side(&primary_dir, *stored_side, model)?;
                 None
             }
             _ => anyhow::bail!(
@@ -789,10 +786,13 @@ impl ModelStore {
                     calibration,
                 }
             }
-            PrimaryRule::OneSide { side, .. } => StoredPrimary::OneSide {
-                side: *side,
-                model: read_one_side(&primary_dir, *side, &manifest)?,
-            },
+            PrimaryRule::OneSide { projection, .. } => {
+                let side = projection.side();
+                StoredPrimary::OneSide {
+                    side,
+                    model: read_one_side(&primary_dir, side, &manifest)?,
+                }
+            }
         };
         let meta = self.meta.as_ref().map(|_| read_meta(&models)).transpose()?;
         Ok(StoredModelSet {
@@ -851,17 +851,13 @@ impl ModelStore {
                     projection: projection.clone(),
                 }
             }
-            PrimaryRule::OneSide {
-                side,
-                margin,
-                projection,
-            } => {
-                let model = read_one_side(&primary_dir, *side, &manifest)?;
+            PrimaryRule::OneSide { margin, projection } => {
+                let side = projection.side();
+                let model = read_one_side(&primary_dir, side, &manifest)?;
                 LoadedPrimary::OneSide {
-                    side: *side,
                     margin: *margin,
                     model: model
-                        .load_side(*side, projection.names(), fingerprint)
+                        .load_side(side, projection.names(), fingerprint)
                         .with_context(|| format!("the primary's {} model", side.name()))?,
                     projection: projection.clone(),
                 }
@@ -968,9 +964,15 @@ impl PrimaryRule {
     /// Returns the non-empty margins of this primary rule.
     #[must_use]
     pub const fn margins(&self) -> Margins {
-        match *self {
-            Self::OneSide { side, margin, .. } => Margins::One { side, margin },
-            Self::Orthogonal { long, short, .. } => Margins::Both { long, short },
+        match self {
+            Self::OneSide { margin, projection } => Margins::One {
+                side: projection.side(),
+                margin: *margin,
+            },
+            Self::Orthogonal { long, short, .. } => Margins::Both {
+                long: *long,
+                short: *short,
+            },
         }
     }
 }
@@ -1011,9 +1013,17 @@ impl LoadedPrimary {
     /// Returns the non-empty margins of this primary.
     #[must_use]
     pub const fn margins(&self) -> Margins {
-        match *self {
-            Self::OneSide { side, margin, .. } => Margins::One { side, margin },
-            Self::Orthogonal { long, short, .. } => Margins::Both { long, short },
+        match self {
+            Self::OneSide {
+                margin, projection, ..
+            } => Margins::One {
+                side: projection.side(),
+                margin: *margin,
+            },
+            Self::Orthogonal { long, short, .. } => Margins::Both {
+                long: *long,
+                short: *short,
+            },
         }
     }
 
@@ -1043,7 +1053,9 @@ impl LoadedPrimary {
     /// Iterates over the uniqueness-weighted training baseline of each traded side, the long first.
     pub fn baselines(&self) -> impl Iterator<Item = (Side, f64)> {
         match self {
-            Self::OneSide { side, model, .. } => [Some((*side, model.baseline)), None],
+            Self::OneSide {
+                model, projection, ..
+            } => [Some((projection.side(), model.baseline)), None],
             Self::Orthogonal {
                 level, side_call, ..
             } => {

@@ -628,12 +628,8 @@ impl Training {
                     stored,
                 })
             }
-            PrimaryRule::OneSide {
-                side,
-                margin,
-                projection,
-            } => {
-                let side = *side;
+            PrimaryRule::OneSide { margin, projection } => {
+                let side = projection.side();
                 let rows: Vec<Vec<f64>> = window
                     .iter()
                     .map(|row| projection.row(&row.features, row.payoffs()))
@@ -669,7 +665,6 @@ impl Training {
                 };
                 Ok(PrimaryFit {
                     loaded: LoadedPrimary::OneSide {
-                        side,
                         margin: *margin,
                         model: LoadedModel::new(refit.model, line, refit.baseline),
                         projection: projection.clone(),
