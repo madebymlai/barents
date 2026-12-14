@@ -2,16 +2,17 @@
 
 Thanks for taking an interest in Barents. Bug reports, fixes, test coverage, venue adapter improvements, and clearer documentation are all welcome.
 
-If you have a larger change in mind or want to add a new capability, open an issue first. Talking through the approach before writing code usually saves everyone time.
-
 ## Before you start
 
-One principle shapes most decisions in this repository: Barents builds directly on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) and uses its plain APIs rather than wrapping them. Before proposing a new abstraction or custom path, check whether Nautilus already provides what you need at the pinned commit in [Cargo.toml](Cargo.toml). When Nautilus lacks something Barents needs, we track the gap with an [upstream tracking issue](.github/ISSUE_TEMPLATE/upstream_tracking.md) so any temporary code can be removed once Nautilus adds support (see [Architecture](docs/architecture.md)).
+Barents is intentionally small and opinionated. Feature proposals go through a high bar to keep the codebase lean and avoid bloat - if something adds complexity without clearly carrying its weight, we will usually say no.
+
+Because of that, open an issue before writing code for a new feature so we can agree on whether it fits (see [Architecture](docs/architecture.md) for the design rules).
 
 ## Ways to help
 
-- **Report bugs**: If Barents behaves differently from its docs or `--help`, open a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) with the config, command, and error or unexpected behavior.
-- **Suggest improvements**: Open an [enhancement request](.github/ISSUE_TEMPLATE/feature_request.md) describing what you are trying to run and where the current design falls short.
+- **Report bugs**: If Barents behaves differently from its docs or `--help`, open a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) with the config, command, and what went wrong.
+- **Suggest improvements**: Open an [enhancement request](.github/ISSUE_TEMPLATE/feature_request.md) describing the problem you ran into. Keep in mind that new features are reviewed closely to avoid bloat.
+- **Track upstream gaps**: If something is missing upstream, use the [upstream tracking](.github/ISSUE_TEMPLATE/upstream_tracking.md) template.
 - **Improve docs and examples**: Fixing a confusing explanation, stale reference, or unclear error message is always appreciated.
 - **Send pull requests**: Pick up an open issue or open one for your idea, then open a pull request against `develop`.
 

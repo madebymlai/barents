@@ -112,9 +112,9 @@ NAUTILUS_IB_RUN=1 cargo test --test live ib_gateway:: -- --nocapture
 
 ## Contributing
 
-Bug reports, fixes, documentation improvements, and well-scoped feature work are welcome. If you plan to change behavior or add something substantial, open an issue first so we can agree on the approach.
+Bug reports, fixes, test coverage, and documentation improvements are welcome. New features go through a high bar to keep Barents lean - open an issue first to check whether an idea fits before writing code.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, local checks, and where to start, and [Architecture](docs/architecture.md) for the Nautilus-native design rules. Contributions are licensed under [Apache-2.0](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and local checks. Contributions are licensed under [Apache-2.0](LICENSE).
 
 ## Disclaimer
 
