@@ -6,7 +6,7 @@ Reference examples (bound by the [examples disclaimer](../strategy/examples/READ
 
 - **Basic model**: [`model_ema/`](../strategy/examples/model_ema/) and [`config/model_ema.toml`](../../config/model_ema.toml).
 - **Event filter**: [`model_cross/`](../strategy/examples/model_cross/) and [`config/model_cross.toml`](../../config/model_cross.toml).
-- **Option series**: [`model_option_flow/`](../strategy/examples/model_option_flow/) and [`config/model_option_flow.toml`](../../config/model_option_flow.toml).
+- **Option series**: [`model_options/`](../strategy/examples/model_options/) and [`config/model_options.toml`](../../config/model_options.toml).
 
 ## Authoring and decisions
 

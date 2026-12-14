@@ -136,7 +136,7 @@ async fn history_starts_or_reuses_the_paper_gateway_and_a_second_connection_reus
 }
 
 /// The options of gold's GC under XCEC, OG and its Friday weeklies, at their two nearest expiries,
-/// as `config/model_option_flow.toml` reads them.
+/// as `config/model_options.toml` reads them.
 fn gold_options() -> OptionSeries {
     OptionSeries::new(
         NautilusDataType::TradeTick,

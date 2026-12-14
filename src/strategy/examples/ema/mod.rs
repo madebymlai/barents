@@ -8,8 +8,7 @@
 //! - a hold of `HOLD` from the send
 //!
 //! The stake sizes the trade to risk `[trade] risk` of equity over the stop's distance, which is
-//! one R. Trades may overlap. On a hedging venue each is its own position. On a netting venue
-//! they add into one.
+//! one R. Crosses are skipped while a position or order is already open on the traded instrument.
 //!
 //! The config has:
 //! - `[data]` lists the one bars series of the traded instrument.
@@ -249,6 +248,22 @@ impl EmaCross {
         Rc::clone(&self.warmup)
     }
 
+    /// Returns whether the strategy has no open position and no active, inflight, or open order on
+    /// its traded instrument.
+    fn is_flat(&self) -> bool {
+        let cache = self.cache();
+        let instrument = self.config.trade_instrument_id();
+        let instrument = Some(&instrument);
+        let owner = self.core.strategy_id();
+        let owner = owner.as_ref();
+
+        // An order blocks from local initialization until terminal, exits included
+        cache.positions_open_count(None, instrument, owner, None, None) == 0
+            && cache.orders_active_local_count(None, instrument, owner, None, None) == 0
+            && cache.orders_inflight_count(None, instrument, owner, None, None) == 0
+            && cache.orders_open_count(None, instrument, owner, None, None) == 0
+    }
+
     /// Builds the trade on `side` for `bar`.
     ///
     /// Exits land on the nearest tick, and a tie goes away from the close. One R is the distance
@@ -340,7 +355,7 @@ impl DataActor for EmaCross {
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
         // Temporary: live bars through the warmup, barents#16 and barents#46
         self.warmup.on_bar(bar)?;
-        if self.warmup.is_warming() || !self.signal.initialized()? {
+        if self.warmup.is_warming() || !self.signal.initialized()? || !self.is_flat() {
             return Ok(());
         }
 

@@ -248,10 +248,11 @@ mod tests {
         ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml")).unwrap();
     }
 
-    /// A fold's models are fitted on four fifths of the window, 576 hours, which is 24 days and at
-    /// least 16 weekdays of 23 trading hours. That makes 368 hourly decisions (disjoint horizons,
-    /// as the 45-minute limit is shorter than the hourly cadence). A split leaves at least
-    /// `min_data_in_leaf` raw rows and `min_sum_hessian_in_leaf` horizons on each side.
+    /// A fold's models are fitted on four fifths of the window, 1,152 hours, which is 48 days and
+    /// at least 34 weekdays. Even on NYSE Arca's 6 regular trading hours a day (16 hours full
+    /// session), that makes at least 204 hourly decisions (disjoint horizons, as the 45-minute
+    /// limit is shorter than the hourly cadence). A split leaves at least `min_data_in_leaf` raw
+    /// rows and `min_sum_hessian_in_leaf` horizons on each side.
     #[rstest]
     fn the_example_configs_leaves_split_on_the_rows_its_window_fits_on() {
         let model = ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml"))
@@ -265,7 +266,7 @@ mod tests {
         let folds = i64::try_from(CALIBRATION_FOLDS).unwrap();
         let days = primary.window.as_hours() * (folds - 1) / folds / 24;
         let weekdays = days / 7 * 5 + (days % 7 - 2).max(0);
-        let rows = weekdays * 23 * 60 / every.as_mins();
+        let rows = weekdays * 6 * 60 / every.as_mins();
 
         assert!(
             2 * i64::from(learner.min_data_in_leaf) <= rows,
@@ -483,7 +484,12 @@ mod tests {
         )));
         strategy
             .core
-            .register(TraderId::from("BARENTS-001"), clock.clone(), cache, portfolio)
+            .register(
+                TraderId::from("BARENTS-001"),
+                clock.clone(),
+                cache,
+                portfolio,
+            )
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 
@@ -541,7 +547,12 @@ mod tests {
         )));
         strategy
             .core
-            .register(TraderId::from("BARENTS-001"), clock.clone(), cache, portfolio)
+            .register(
+                TraderId::from("BARENTS-001"),
+                clock.clone(),
+                cache,
+                portfolio,
+            )
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 

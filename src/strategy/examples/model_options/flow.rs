@@ -1,4 +1,4 @@
-//! Defines the option flow, the feature of the `model_option_flow` strategy: the premium the
+//! Defines the option flow, the feature of the `model_options` strategy: the premium the
 //! trades of an option series paid over a window, signed by each trade's side and weighted by each
 //! option's delta, so that bought calls and sold puts count up and sold calls and bought puts down.
 //!

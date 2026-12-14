@@ -243,7 +243,7 @@ mod tests {
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
-            Some(vec![InstrumentId::from("XAUUSD.ICMARKETS")])
+            Some(vec![InstrumentId::from("GLD.ARCX")])
         );
         strategy.warmup().cache_config().unwrap();
     }

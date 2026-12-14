@@ -1,4 +1,4 @@
-//! The `model_option_flow` strategy's feature (`strategy::model_option_flow`) in a dataset run: the
+//! The `model_options` strategy's feature (`strategy::model_options`) in a dataset run: the
 //! premium of gold's options' trades, signed by side and weighted by Nautilus' delta.
 //!
 //! The catalog holds IC's gold quoted every minute, CME gold's February future GCG27 with one
@@ -22,7 +22,7 @@ use barents::{
     model::handle::{Mode, SettledRows},
     strategy::{
         Part,
-        model_option_flow::{ModelOptionFlowConfig, ModelOptionFlowParams},
+        model_options::{ModelOptionsConfig, ModelOptionsParams},
     },
 };
 use jiff::{SignedDuration, Timestamp};
@@ -172,8 +172,8 @@ fn catalog() -> tempfile::TempDir {
 /// Runs a dataset run of the strategy's features over the catalog, returning each row's decision
 /// time and flow.
 fn rows() -> Vec<(Timestamp, f64)> {
-    let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-    let features = ModelOptionFlowParams::features(&config).unwrap().unwrap();
+    let config = ModelOptionsConfig::load(CONFIG).unwrap();
+    let features = ModelOptionsParams::features(&config).unwrap().unwrap();
     let options = config.data_requirements().options;
     let mut requirements = dataset::requirements();
     requirements.options.clone_from(&options);
@@ -386,8 +386,8 @@ mod on_october_s_future {
     }
 
     fn rows() -> Vec<(Timestamp, f64)> {
-        let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-        let features = ModelOptionFlowParams::features(&config).unwrap().unwrap();
+        let config = ModelOptionsConfig::load(CONFIG).unwrap();
+        let features = ModelOptionsParams::features(&config).unwrap().unwrap();
         let options = config.data_requirements().options;
         let mut requirements = dataset::requirements();
         requirements.options.clone_from(&options);

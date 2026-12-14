@@ -1,4 +1,4 @@
-//! Defines the features of the `model_option_flow` strategy: the option flow of each option series
+//! Defines the features of the `model_options` strategy: the option flow of each option series
 //! the strategy reads (`flow::OptionFlow`), built from `[indicators.flow]`.
 //!
 //! Each reads its option series, whose underlying is a futures root of the roll calendar: Nautilus'
@@ -17,7 +17,7 @@ use crate::{
     strategy::{Declared, Series},
 };
 
-use super::{ModelOptionFlowConfig, flow::FlowArgs};
+use super::{ModelOptionsConfig, flow::FlowArgs};
 
 pub(super) const FLOW: Declared<FlowArgs> = Declared::new("flow");
 
@@ -38,7 +38,7 @@ const VERSION: u32 = 1;
 /// # Panics
 ///
 /// Panics if `[indicators]` does not build the flow, which the load refuses.
-pub(super) fn features(config: &ModelOptionFlowConfig) -> anyhow::Result<Rc<FeatureSet>> {
+pub(super) fn features(config: &ModelOptionsConfig) -> anyhow::Result<Rc<FeatureSet>> {
     let mut builder = FeatureSet::builder()
         .version(VERSION)
         .warmup(config.data.warmup);
@@ -103,7 +103,7 @@ mod tests {
 
     // Built without the load's check of the series against what the features read
     fn built(toml: &str) -> anyhow::Result<Rc<FeatureSet>> {
-        let config: ModelOptionFlowConfig = toml::from_str(toml).unwrap();
+        let config: ModelOptionsConfig = toml::from_str(toml).unwrap();
         features(&config)
     }
 
