@@ -12,11 +12,14 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `ctrader` bracket denials, failed pending-leg modifies, and uncached cancels to leave `Dispatch` clean and emit `OrderCancelDenied`
+- Fixed `CTraderExecutionClientFactory` to declare `requires_order_retention_on_command_timeout` matching `retain_unresolved_submissions`
 - Fixed `venues::fill_history` and `venues::live_clients` to check `serves_options` before reading credentials or connecting
 - Fixed `StandardConfig::load` and `validate` to reject meta-only features when `[model.meta]` is absent and build `Part::features` once
 
 ### Internal Improvements
 
+- Improved `ctrader` execution command preparation to run atomically under one `Dispatch` lock and deduplicated session bootstrap and pagination
 - Improved `venues::Row` to own option routing and Databento fills, removing upward routing imports from `catalog`, `ib`, `lse`, and `okx`
 
 ---

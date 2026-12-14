@@ -45,8 +45,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::common::messages::{
-    ProtoOaClosePositionReq, ProtoOaNewOrderReq, ProtoOaOrderTriggerMethod, ProtoOaOrderType,
-    ProtoOaTimeInForce, ProtoOaTradeSide,
+    ProtoOaAmendOrderReq, ProtoOaAmendPositionSltpReq, ProtoOaClosePositionReq, ProtoOaNewOrderReq,
+    ProtoOaOrderTriggerMethod, ProtoOaOrderType, ProtoOaTimeInForce, ProtoOaTradeSide,
 };
 
 /// The request's `clientMsgId`.
@@ -134,6 +134,13 @@ impl Leg {
         match self {
             Self::StopLoss => OrderType::StopMarket,
             Self::TakeProfit => OrderType::Limit,
+        }
+    }
+
+    pub(super) fn price(self, order: &OrderAny) -> Option<Price> {
+        match self {
+            Self::StopLoss => order.trigger_price(),
+            Self::TakeProfit => order.price(),
         }
     }
 }
@@ -263,6 +270,47 @@ pub(super) fn placement(
         order_type => return Err(OrderDeniedReason::UnsupportedOrderType { order_type }),
     }
     Ok(Placement::New(request))
+}
+
+/// Builds the amendment of a pending `order`, carrying any bracket `protection`.
+pub(super) fn amend_order(
+    order: &OrderAny,
+    venue: i64,
+    quantity: Quantity,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    protection: Protection,
+) -> Result<ProtoOaAmendOrderReq, OrderDeniedReason> {
+    let mut request = ProtoOaAmendOrderReq {
+        order_id: venue,
+        volume: Some(volume(quantity)?),
+        stop_loss: protection.stop_loss.map(|p| p.as_f64()),
+        take_profit: protection.take_profit.map(|p| p.as_f64()),
+        ..Default::default()
+    };
+
+    match order.order_type() {
+        OrderType::Limit => request.limit_price = price.or(order.price()).map(|p| p.as_f64()),
+        OrderType::StopMarket => {
+            request.stop_price = trigger_price.or(order.trigger_price()).map(|p| p.as_f64());
+            request.set_stop_trigger_method(trigger_method(order.trigger_type())?);
+        }
+        _ => {}
+    }
+    Ok(request)
+}
+
+/// Builds the amendment setting both protections on `position`.
+pub(super) fn amend_position_sltp(
+    position: i64,
+    protection: Protection,
+) -> ProtoOaAmendPositionSltpReq {
+    ProtoOaAmendPositionSltpReq {
+        position_id: position,
+        stop_loss: protection.stop_loss.map(|p| p.as_f64()),
+        take_profit: protection.take_profit.map(|p| p.as_f64()),
+        ..Default::default()
+    }
 }
 
 fn validate(order: &OrderAny) -> Result<(), OrderDeniedReason> {
