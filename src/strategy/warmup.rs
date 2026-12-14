@@ -120,7 +120,7 @@
 //! Each series' history comes in the windows of its own request. The venues answer them in their
 //! own order, not in time order across series. The warmup therefore merges its history across
 //! series (`merge`, which says the rule): Temporary until Nautilus hands a warmup's history in time
-//! order across data types, barents#46. The merge works as follows:
+//! order across data types: barents#46, `nautilus_trader#5779`. The merge works as follows:
 //! - It queues the history of each series a fed indicator reads. The other series go on as they
 //!   come.
 //! - It hands the history to the hold in `ts_init` order, as a replay does.

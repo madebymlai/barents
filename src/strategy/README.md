@@ -205,7 +205,7 @@ Temporary: `Warmup` buffers incoming live ticks and bars until the final histori
 
 ### Merge
 
-Temporary: Because each venue answers per-series windows asynchronously, `Warmup` merges historical data across series in `ts_init` order so multi-series features receive history in backtest replay order until Nautilus delivers cross-type ordered warmup (barents#46; see [`warmup/merge.rs`](warmup/merge.rs)).
+Temporary: Because each venue answers per-series windows asynchronously, `Warmup` merges historical data across series in `ts_init` order so multi-series features receive history in backtest replay order until Nautilus delivers cross-type ordered warmup (barents#46; upstream nautilus_trader#5779; see [`warmup/merge.rs`](warmup/merge.rs)).
 
 - **Ordering**: Sorts by `ts_init` (live deduplication uses `ts_event` per series). Built bars timestamp at the latest underlying tick that closed them. Ties break in backtest order: custom data, ticks in catalog series order, then built bars.
 - **Completion and errors**: A series that completes or fails stops blocking others. The merge aborts warmup incomplete (naming the offending series) if buffered history exceeds the 2 GiB cap (`merge::HELD`) or if any series delivers out-of-order timestamps or windows.

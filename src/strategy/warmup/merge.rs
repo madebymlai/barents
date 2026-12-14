@@ -15,7 +15,7 @@
 //!
 //! Temporary until Nautilus hands a warmup's history in time order across data types:
 //! barents#46 (<https://github.com/madebymlai/barents/issues/46>), which holds the
-//! evidence and the upstream fix. Each Nautilus request runs its own window pipeline
+//! evidence; upstream `nautilus_trader#5779`. Each Nautilus request runs its own window pipeline
 //! (`dispatch_next_time_range_pipeline_request` in `crates/data/src/engine/time_range.rs`), and its
 //! responses reach the actor as they arrive. `RequestJoin` orders the legs of one data type alone.
 //! Once this merge goes, the warmup requests each window's series as one join. The merge is
