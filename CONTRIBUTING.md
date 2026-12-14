@@ -10,7 +10,7 @@ Because of that, open an issue before writing code for a new feature so we can a
 
 ## Ways to help
 
-- **Report bugs**: If Barents behaves differently from its docs or `--help`, open a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) with the config, command, and what went wrong.
+- **Report bugs**: Found broken behavior, a crash, or something that does not match its docs? Open a [bug report](.github/ISSUE_TEMPLATE/bug_report.md) with the config, command, and what went wrong.
 - **Suggest improvements**: Open an [enhancement request](.github/ISSUE_TEMPLATE/feature_request.md) describing the problem you ran into. Keep in mind that new features are reviewed closely to avoid bloat.
 - **Track upstream gaps**: If something is missing upstream, use the [upstream tracking](.github/ISSUE_TEMPLATE/upstream_tracking.md) template.
 - **Improve docs and examples**: Fixing a confusing explanation, stale reference, or unclear error message is always appreciated.
