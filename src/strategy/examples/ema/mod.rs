@@ -186,7 +186,7 @@ impl EmaCross {
     ///
     /// Returns an error if the config is invalid.
     pub fn new(config: EmaCrossConfig) -> anyhow::Result<Self> {
-        Self::built(config, Warmup::replayed)
+        Self::built(config, |_| Warmup::replayed())
     }
 
     /// Creates the strategy as a backtest runs it, warming up on replayed data until
@@ -196,9 +196,7 @@ impl EmaCross {
     ///
     /// Returns an error if the config is invalid.
     pub fn backtest(config: EmaCrossConfig, deciding_from: Timestamp) -> anyhow::Result<Self> {
-        Self::built(config, |requirements| {
-            Warmup::backtest(requirements, deciding_from)
-        })
+        Self::built(config, |_| Warmup::backtest(deciding_from))
     }
 
     /// Creates the strategy as a live node runs it. It requests its warmup at start.

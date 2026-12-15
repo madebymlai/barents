@@ -6,7 +6,7 @@
 //! target is worked out by hand.
 //!
 //! - The probe subscribes to the ATR's hourly bars as a model handle does
-//!   (`Targets::atr_bar_type`, `strategy::subscriptions`).
+//!   (`TargetSetter::atr_bar_type`, `strategy::subscriptions`).
 //! - Deciding on LAST bars built from the trades alone is deciding on the trades.
 //! - A denied order, or a side whose reference size rounds to none, fails the run with its reason.
 //! - A dataset run settles the rows a backtest does, net of the run's commission.
@@ -192,7 +192,7 @@ impl TargetProbe {
             },
         )
         .unwrap();
-        let warmup = targets.warmed(Warmup::replayed(&source.requirements()).feeding(
+        let warmup = targets.setter().warmed(Warmup::replayed().feeding(
             &features.bar_types(),
             Rc::clone(&features) as SharedActorIndicator,
         ));
@@ -251,7 +251,7 @@ impl DataActor for TargetProbe {
         Rc::clone(&self.targets).start(self)?;
         let now = self.clock().utc_now();
         Subscriptions::new(
-            self.targets.atr_bar_type().into_iter().collect(),
+            self.targets.setter().atr_bar_type().into_iter().collect(),
             vec![],
             vec![],
         )

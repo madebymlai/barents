@@ -186,10 +186,10 @@ use nautilus_model::{
 use serde_json::{Value, json};
 
 use crate::{
-    rolls::{ContinuousBars, Transition, TransitionTable},
+    rolls::{ContinuousBars, Transition},
     strategy::requirements::{
-        CatalogSeries, CustomSeries, CustomSlice, DataRequirements, SeriesSlice, TickSeries,
-        bar_sources,
+        CatalogSeries, CustomSeries, CustomSlice, DataRequirements, SeriesSlice, SourceSlice,
+        TickSeries,
     },
     time_range::{self, Windows},
     venues,
@@ -250,15 +250,123 @@ pub trait RollIndicator {
     fn handle_roll(&self, roll: &Transition);
 }
 
-/// A strategy's warmup for a live node (`live`) or a replay (`replayed`).
+/// The indicators fed through a warmup, live or replayed.
+///
+/// Replay dispatches straight to these lists without touching `Hold` or `Merge`.
+#[derive(Default)]
+struct Feeds {
+    ticks: Vec<SharedActorIndicator>,
+    bars: Vec<SharedActorIndicator>,
+    books: Vec<Rc<dyn BookIndicator>>,
+    custom: Vec<Rc<dyn CustomIndicator>>,
+    rolls: Vec<Rc<dyn RollIndicator>>,
+}
+
+impl Feeds {
+    fn handle_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
+        for indicator in &self.ticks {
+            indicator.handle_quote(quote)?;
+        }
+        Ok(())
+    }
+
+    fn handle_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
+        for indicator in &self.ticks {
+            indicator.handle_trade(trade)?;
+        }
+        Ok(())
+    }
+
+    fn handle_depth(&self, depth: &OrderBookDepth) {
+        for books in &self.books {
+            books.handle_depth(depth);
+        }
+    }
+
+    fn handle_deltas(&self, deltas: &OrderBookDeltas) {
+        for books in &self.books {
+            books.handle_deltas(deltas);
+        }
+    }
+
+    fn handle_custom(&self, data: &CustomData) {
+        for custom in &self.custom {
+            custom.handle_custom(data);
+        }
+    }
+
+    fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        for indicator in &self.bars {
+            indicator.handle_bar(bar)?;
+        }
+        Ok(())
+    }
+
+    fn handle_roll(&self, roll: &Transition) {
+        for rolls in &self.rolls {
+            rolls.handle_roll(roll);
+        }
+    }
+
+    fn hand(&self, tick: &Tick) -> anyhow::Result<()> {
+        match tick {
+            Tick::Quote(quote) => self.handle_quote(quote),
+            Tick::Trade(trade) => self.handle_trade(trade),
+            Tick::Depth(depth) => {
+                self.handle_depth(depth);
+                Ok(())
+            }
+            Tick::Deltas(deltas) => {
+                self.handle_deltas(deltas);
+                Ok(())
+            }
+            Tick::Custom(data) => {
+                self.handle_custom(data);
+                Ok(())
+            }
+            Tick::Bar(bar) => self.handle_bar(bar),
+            Tick::Roll(roll) => {
+                self.handle_roll(roll);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Debug for Feeds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(Feeds))
+            .field("ticks", &self.ticks.len())
+            .field("bars", &self.bars.len())
+            .field("books", &self.books.len())
+            .field("custom", &self.custom.len())
+            .field("rolls", &self.rolls.len())
+            .finish()
+    }
+}
+
+/// A strategy's warmup for a live node (`live`) or a replay (`backtest`, `replayed`).
 ///
 /// It is the one owner of the protocol above. Nautilus delivers historical data only to the
 /// strategy's own hooks, so the strategy delegates them to its warmup, as the module lists. On a
-/// replay, `start` requests nothing and live data goes straight to the indicators.
+/// replay, `start` requests nothing and live data goes straight to the indicators without touching
+/// `Hold` or `Merge`.
 ///
 /// The strategies read no bars on a root, so a warmup has no continuous bars.
 pub struct Warmup {
-    start: Start,
+    feeds: Feeds,
+    mode: WarmupMode,
+}
+
+enum WarmupMode {
+    Live(Box<LiveWarmup>),
+    Replay {
+        until: Option<UnixNanos>,
+        clock: RefCell<Option<Rc<RefCell<dyn Clock>>>>,
+    },
+}
+
+struct LiveWarmup {
     length: SignedDuration,
     bar_types: Vec<BarType>,
     harness: Vec<BarType>,
@@ -275,55 +383,16 @@ pub struct Warmup {
     /// Temporary until Nautilus hands a warmup's history in time order across data types:
     /// barents#46.
     merge: Merge,
+    /// Temporary: the hold of live data, barents#16.
     hold: Hold,
     end: Cell<UnixNanos>,
     group: Cell<UUID4>,
     warming: Cell<bool>,
-    clock: RefCell<Option<Rc<RefCell<dyn Clock>>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Start {
-    Request,
-    Replay { until: Option<UnixNanos> },
-}
-
-impl Warmup {
-    /// Returns the warmup for a strategy with `requirements` on a live node.
-    ///
-    /// It requests `requirements.warmup` of history.
-    #[must_use]
-    pub fn live(requirements: &DataRequirements) -> Self {
-        Self::of(requirements, Start::Request)
-    }
-
-    /// Returns the warmup for a strategy with `requirements` in a backtest trading from
-    /// `deciding_from`.
-    ///
-    /// It requests nothing. Once started, [`Self::is_warming`] stays true while the actor's clock
-    /// is before `deciding_from`, so indicators warm on `[deciding_from - warmup, deciding_from)`
-    /// without trading.
-    #[must_use]
-    pub fn backtest(requirements: &DataRequirements, deciding_from: Timestamp) -> Self {
-        Self::of(
-            requirements,
-            Start::Replay {
-                until: Some(UnixNanos::from(deciding_from)),
-            },
-        )
-    }
-
-    /// Returns the warmup for a strategy with `requirements` in a dataset run or un-gated replay.
-    ///
-    /// It requests nothing and [`Self::is_warming`] is always false.
-    #[must_use]
-    pub fn replayed(requirements: &DataRequirements) -> Self {
-        Self::of(requirements, Start::Replay { until: None })
-    }
-
-    fn of(requirements: &DataRequirements, start: Start) -> Self {
+impl LiveWarmup {
+    fn new(requirements: &DataRequirements) -> Self {
         Self {
-            start,
             length: requirements.warmup,
             bar_types: requirements.bar_types.clone(),
             harness: Vec::new(),
@@ -339,22 +408,92 @@ impl Warmup {
             end: Cell::new(UnixNanos::default()),
             group: Cell::new(UUID4::new()),
             warming: Cell::new(false),
-            clock: RefCell::new(None),
+        }
+    }
+
+    fn built(&self) -> Vec<BarType> {
+        self.bar_types
+            .iter()
+            .chain(&self.harness)
+            .copied()
+            .collect()
+    }
+
+    /// Ends the merge and the hold of a live start.
+    ///
+    /// Hands on the history held, then the live ticks. Returns whether the merge was cut, which
+    /// means the warmup ended incomplete.
+    fn end(&self, feeds: &Feeds) -> anyhow::Result<bool> {
+        // Temporary: the merge's end, barents#46
+        let cut = self.merge.end(&self.hold, feeds)?;
+
+        // Temporary: the hold of live data, barents#16
+        self.hold.release(feeds)?;
+        Ok(cut)
+    }
+
+    /// Hands `ticks`, from a response, to the merge (see `merge`).
+    fn history(&self, ticks: impl IntoIterator<Item = Tick>, feeds: &Feeds) -> anyhow::Result<()> {
+        // Temporary: the merge of the history across series, barents#46
+        self.merge.history(ticks, &self.hold, feeds)
+    }
+}
+
+impl Warmup {
+    /// Returns the warmup for a strategy with `requirements` on a live node.
+    ///
+    /// It requests `requirements.warmup` of history.
+    #[must_use]
+    pub fn live(requirements: &DataRequirements) -> Self {
+        Self {
+            feeds: Feeds::default(),
+            mode: WarmupMode::Live(Box::new(LiveWarmup::new(requirements))),
+        }
+    }
+
+    /// Returns the warmup for a strategy in a backtest or dataset replay trading from
+    /// `deciding_from`.
+    ///
+    /// It requests nothing. Once started, [`Self::is_warming`] stays true while the actor's clock
+    /// is before `deciding_from`, so indicators warm on `[deciding_from - warmup, deciding_from)`
+    /// without trading.
+    #[must_use]
+    pub fn backtest(deciding_from: Timestamp) -> Self {
+        Self {
+            feeds: Feeds::default(),
+            mode: WarmupMode::Replay {
+                until: Some(UnixNanos::from(deciding_from)),
+                clock: RefCell::new(None),
+            },
+        }
+    }
+
+    /// Returns the warmup for an un-gated replay.
+    ///
+    /// It requests nothing and [`Self::is_warming`] is always false.
+    #[must_use]
+    pub fn replayed() -> Self {
+        Self {
+            feeds: Feeds::default(),
+            mode: WarmupMode::Replay {
+                until: None,
+                clock: RefCell::new(None),
+            },
         }
     }
 
     /// Returns the warmup that also hands its bars to `indicator`.
     ///
     /// The indicator reads the bars of `bar_types` alone. These are the bars its requests build
-    /// and the live and replayed ones from `on_bar`. The hold holds them and deduplicates them
-    /// against the history (see `hold`), and the merge orders them. The indicator is registered
-    /// with Nautilus for no bar of its own.
+    /// and the live and replayed ones from `on_bar`. Live, the hold holds them and deduplicates
+    /// them against the history (see `hold`), and the merge orders them. The indicator is
+    /// registered with Nautilus for no bar of its own.
     #[must_use]
     pub fn feeding(mut self, bar_types: &[BarType], indicator: SharedActorIndicator) -> Self {
-        self.fed_bars.extend(bar_types);
-
-        // Temporary: the hold of live data, barents#16
-        self.hold.feeding_bars(indicator);
+        if let WarmupMode::Live(live) = &mut self.mode {
+            live.fed_bars.extend(bar_types);
+        }
+        self.feeds.bars.push(indicator);
         self
     }
 
@@ -365,8 +504,11 @@ impl Warmup {
     /// goes on with them once the strategy subscribes.
     #[must_use]
     pub fn building(mut self, bar_type: BarType, indicator: SharedActorIndicator) -> Self {
-        if !self.bar_types.contains(&bar_type) && !self.harness.contains(&bar_type) {
-            self.harness.push(bar_type);
+        if let WarmupMode::Live(live) = &mut self.mode
+            && !live.bar_types.contains(&bar_type)
+            && !live.harness.contains(&bar_type)
+        {
+            live.harness.push(bar_type);
         }
         self.feeding(&[bar_type], indicator)
     }
@@ -374,33 +516,33 @@ impl Warmup {
     /// Returns the warmup that also hands book depth and deltas to `books`.
     ///
     /// The indicator reads the depth and deltas of `ticks`. These are the ones from its responses
-    /// and the live ones from `on_book_depth` and `on_book_deltas`. The hold holds and
+    /// and the live ones from `on_book_depth` and `on_book_deltas`. Live, the hold holds and
     /// deduplicates them as `feeding` does, and the merge orders `ticks` as `feeding_ticks` does.
     #[must_use]
     pub fn feeding_books(mut self, ticks: &[TickSeries], books: Rc<dyn BookIndicator>) -> Self {
-        self.fed_ticks.extend_from_slice(ticks);
-
-        // Temporary: the hold of live data, barents#16
-        self.hold.feeding_books(books);
+        if let WarmupMode::Live(live) = &mut self.mode {
+            live.fed_ticks.extend_from_slice(ticks);
+        }
+        self.feeds.books.push(books);
         self
     }
 
     /// Returns the warmup that also hands custom data to `custom`.
     ///
     /// The indicator reads the custom data of `series`. This is the data from its responses and the
-    /// live and replayed points from `on_data`. The hold holds and deduplicates them as `feeding`
-    /// does. The merge orders `series` across their contract slices over `[now - warmup, now]`
-    /// (`CustomSeries::slices`).
+    /// live and replayed points from `on_data`. Live, the hold holds and deduplicates them as
+    /// `feeding` does, and the merge orders `series` across their contract slices over
+    /// `[now - warmup, now]` (`CustomSeries::slices`).
     #[must_use]
     pub fn feeding_custom(
         mut self,
         series: &[CustomSeries],
         custom: Rc<dyn CustomIndicator>,
     ) -> Self {
-        self.fed_custom.extend_from_slice(series);
-
-        // Temporary: the hold of live data, barents#16
-        self.hold.feeding_custom(custom);
+        if let WarmupMode::Live(live) = &mut self.mode {
+            live.fed_custom.extend_from_slice(series);
+        }
+        self.feeds.custom.push(custom);
         self
     }
 
@@ -411,10 +553,10 @@ impl Warmup {
     /// indicator reads, such as a conversion pair's quotes, goes on as it comes.
     #[must_use]
     pub fn feeding_ticks(mut self, ticks: &[TickSeries], indicator: SharedActorIndicator) -> Self {
-        self.fed_ticks.extend_from_slice(ticks);
-
-        // Temporary: the hold of live data, barents#16
-        self.hold.feeding(indicator);
+        if let WarmupMode::Live(live) = &mut self.mode {
+            live.fed_ticks.extend_from_slice(ticks);
+        }
+        self.feeds.ticks.push(indicator);
         self
     }
 
@@ -425,7 +567,7 @@ impl Warmup {
     /// live roll arriving while warmup is still pending.
     #[must_use]
     pub fn feeding_rolls(mut self, rolls: Rc<dyn RollIndicator>) -> Self {
-        self.hold.feeding_rolls(rolls);
+        self.feeds.rolls.push(rolls);
         self
     }
 
@@ -437,9 +579,9 @@ impl Warmup {
     ///
     /// Returns an error if subtracting the warmup duration from `now` overflows.
     pub fn history_start(&self, now: Timestamp) -> anyhow::Result<Timestamp> {
-        match self.start {
-            Start::Request => Ok(now.checked_sub(self.length)?),
-            Start::Replay { .. } => Ok(now),
+        match &self.mode {
+            WarmupMode::Live(live) => Ok(now.checked_sub(live.length)?),
+            WarmupMode::Replay { .. } => Ok(now),
         }
     }
 
@@ -478,73 +620,78 @@ impl Warmup {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        match self.start {
-            Start::Request => {
-                self.end.set(UnixNanos::from(now));
-                self.group.set(UUID4::new());
-                self.warming.set(true);
+        match &self.mode {
+            WarmupMode::Live(live) => {
+                live.end.set(UnixNanos::from(now));
+                live.group.set(UUID4::new());
+                live.warming.set(true);
 
                 // Temporary: the hold of live data, barents#16
-                self.hold.hold();
+                live.hold.hold();
 
-                let mut ticks = self.ticks.clone();
+                let mut ticks = live.ticks.clone();
                 for tick in read {
                     if !ticks.contains(tick) {
                         ticks.push(tick.clone());
                     }
                 }
                 let requirements = DataRequirements {
-                    bar_types: self.built(),
+                    bar_types: live.built(),
                     ticks,
-                    custom: self.custom.clone(),
+                    custom: live.custom.clone(),
                     options: vec![],
-                    warmup: self.length,
+                    warmup: live.length,
                 };
                 let requested = start(
                     actor,
                     now,
                     &requirements,
                     &ContinuousBars::default(),
-                    self.group.get(),
+                    live.group.get(),
                 )?;
 
                 // Temporary: the merge of the history across series, until Nautilus hands it in
                 // time order, barents#46. The merge ranks ties by the strategy's own series,
                 // as a replay reads them (`Backtest::series`), not by the harness's bars.
                 let own = DataRequirements {
-                    bar_types: self.bar_types.clone(),
+                    bar_types: live.bar_types.clone(),
                     ..requirements.clone()
                 };
                 let fed = DataRequirements {
-                    bar_types: self.fed_bars.clone(),
-                    ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
-                    custom: self.fed_custom.clone(),
+                    bar_types: live.fed_bars.clone(),
+                    ticks: live.fed_ticks.iter().chain(fed).cloned().collect(),
+                    custom: live.fed_custom.clone(),
                     options: vec![],
-                    warmup: self.length,
+                    warmup: live.length,
                 };
-                let history_start = now.checked_sub(self.length)?;
-                self.merge.start(&requested, &own, &fed, history_start, now);
+                let history_start = now.checked_sub(live.length)?;
+                live.merge.start(&requested, &own, &fed, history_start, now);
 
                 if requested.is_empty() {
-                    self.warming.set(false);
-                    self.end()?;
+                    live.warming.set(false);
+                    live.end(&self.feeds)?;
                 }
             }
-            Start::Replay { until: Some(_) } => {
-                self.clock.replace(Some(actor.clock_rc()));
+            WarmupMode::Replay {
+                until: Some(_),
+                clock,
+            } => {
+                clock.replace(Some(actor.clock_rc()));
             }
-            Start::Replay { until: None } => {}
+            WarmupMode::Replay { until: None, .. } => {}
         }
         Ok(())
     }
 
     /// Reads `response`, from the actor's `on_data_response`.
     ///
-    /// It does three things:
+    /// Live, it does three things:
     /// - Hands the bars the request built since the last response to the merge, with the latest
     ///   data the window brought.
     /// - At a request's completion, frees the hold its series has on the others.
     /// - Logs the end of the warmup.
+    ///
+    /// On a replay, it is a no-op.
     ///
     /// # Errors
     ///
@@ -561,49 +708,23 @@ impl Warmup {
     where
         A: DataActor + DataActorNative,
     {
-        let ends = *response.correlation_id() == self.group.get();
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        let ends = *response.correlation_id() == live.group.get();
         if ends {
-            self.warming.set(false);
+            live.warming.set(false);
         }
 
         // Temporary: the merge reads the bars the request built and its end, barents#46
-        self.merge
-            .response(actor, response, self.end.get(), &self.hold)?;
-        let cut = if ends { self.end()? } else { false };
+        live.merge
+            .response(actor, response, live.end.get(), &live.hold, &self.feeds)?;
+        let cut = if ends { live.end(&self.feeds)? } else { false };
 
-        if finished(self.group.get(), response)? && !cut {
+        if finished(live.group.get(), response)? && !cut {
             log::info!("Warmup complete");
         }
         Ok(())
-    }
-
-    /// Ends the merge and the hold of a live start.
-    ///
-    /// Hands on the history held, then the live ticks. Returns whether the merge was cut, which
-    /// means the warmup ended incomplete.
-    fn end(&self) -> anyhow::Result<bool> {
-        // Temporary: the merge's end, barents#46
-        let cut = self.merge.end(&self.hold)?;
-
-        // Temporary: the hold of live data, barents#16
-        self.hold.release()?;
-        Ok(cut)
-    }
-
-    /// Hands `ticks`, from a response, to the merge (see `merge`).
-    ///
-    /// The warmup ends incomplete if the merge goes past its bound or a series' history is out of
-    /// time order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - An indicator reading a tick fails.
-    /// - The merge goes past its bound, naming the series.
-    /// - The series is out of time order, naming the series.
-    fn history(&self, ticks: impl IntoIterator<Item = Tick>) -> anyhow::Result<()> {
-        // Temporary: the merge of the history across series, barents#46
-        self.merge.history(ticks, &self.hold)
     }
 
     /// Reads the completion of every request of the last start, then the completion of its group.
@@ -612,8 +733,11 @@ impl Warmup {
     where
         A: DataActor + DataActorNative,
     {
-        let requests = self.merge.pending();
-        for id in requests.into_iter().chain([self.group.get()]) {
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        let requests = live.merge.pending();
+        for id in requests.into_iter().chain([live.group.get()]) {
             self.on_data_response(actor, &DataResponseEnvelope::terminal(id, None))?;
         }
         Ok(())
@@ -625,7 +749,10 @@ impl Warmup {
     where
         A: DataActor + DataActorNative,
     {
-        let failed = DataResponseEnvelope::terminal(self.group.get(), Some(reason.to_string()));
+        let WarmupMode::Live(live) = &self.mode else {
+            panic!("only a live warmup has a request group to fail");
+        };
+        let failed = DataResponseEnvelope::terminal(live.group.get(), Some(reason.to_string()));
         self.on_data_response(actor, &failed)
             .expect_err("a failed group is an error")
     }
@@ -637,15 +764,17 @@ impl Warmup {
     /// `deciding_from`. Until then the indicators hold a partial state to decide on.
     #[must_use]
     pub fn is_warming(&self) -> bool {
-        match self.start {
+        match &self.mode {
             // Temporary: the merge cut ends the warmup incomplete, barents#46
-            Start::Request => self.warming.get() && !self.merge.is_cut(),
-            Start::Replay { until: Some(until) } => self
-                .clock
+            WarmupMode::Live(live) => live.warming.get() && !live.merge.is_cut(),
+            WarmupMode::Replay {
+                until: Some(until),
+                clock,
+            } => clock
                 .borrow()
                 .as_ref()
-                .is_some_and(|clock| clock.borrow().timestamp_ns() < until),
-            Start::Replay { until: None } => false,
+                .is_some_and(|clock| clock.borrow().timestamp_ns() < *until),
+            WarmupMode::Replay { until: None, .. } => false,
         }
     }
 
@@ -659,10 +788,14 @@ impl Warmup {
     /// - The merge goes past its bound, which ends the warmup incomplete.
     /// - The series' history comes out of time order, which ends the warmup incomplete.
     pub fn on_historical_book_depth(&self, response: &[OrderBookDepth]) -> anyhow::Result<()> {
-        self.history(
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        live.history(
             response
                 .iter()
                 .map(|depth| Tick::Depth(Box::new(depth.clone()))),
+            &self.feeds,
         )
     }
 
@@ -676,22 +809,40 @@ impl Warmup {
     /// Returns an error if an indicator reading a tick fails, or if the merge goes past its bound,
     /// as `on_historical_book_depth`.
     pub fn on_historical_book_deltas(&self, response: &[OrderBookDelta]) -> anyhow::Result<()> {
-        self.history(batches(response).into_iter().map(Tick::Deltas))
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        live.history(batches(response).into_iter().map(Tick::Deltas), &self.feeds)
     }
 
-    /// Takes `depth`, a live snapshot, from the actor's `on_book_depth`.
+    /// Takes `depth`, a live or replayed snapshot, from the actor's `on_book_depth`.
     ///
-    /// It treats the snapshot as `on_quote` treats a quote, for the book indicators (see `hold`). A
-    /// book indicator reads depth without failing.
+    /// Live, it treats the snapshot as `on_quote` treats a quote, for the book indicators (see
+    /// `hold`). On a replay, it hands `depth` straight to the book indicators.
     pub fn on_book_depth(&self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Depth(Box::new(depth.clone())))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live
+                .hold
+                .live(Tick::Depth(Box::new(depth.clone())), &self.feeds),
+            WarmupMode::Replay { .. } => {
+                self.feeds.handle_depth(depth);
+                Ok(())
+            }
+        }
     }
 
-    /// Takes `deltas`, a live batch, from the actor's `on_book_deltas`, as `on_book_depth` does it.
+    /// Takes `deltas`, a live or replayed batch, from the actor's `on_book_deltas`, as
+    /// `on_book_depth` does it.
     pub fn on_book_deltas(&self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Deltas(deltas.clone()))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live.hold.live(Tick::Deltas(deltas.clone()), &self.feeds),
+            WarmupMode::Replay { .. } => {
+                self.feeds.handle_deltas(deltas);
+                Ok(())
+            }
+        }
     }
 
     /// Takes `roll`, a futures transition from `Roller::on_time_event`.
@@ -699,7 +850,12 @@ impl Warmup {
     /// While a live warmup is pending, the roll is held in arrival order until history finishes.
     /// After warmup, and on a replay, it passes straight through to fed roll indicators.
     pub fn on_roll(&self, roll: Transition) {
-        let _ = self.hold.live(Tick::Roll(roll));
+        match &self.mode {
+            WarmupMode::Live(live) => {
+                let _ = live.hold.live(Tick::Roll(roll), &self.feeds);
+            }
+            WarmupMode::Replay { .. } => self.feeds.handle_roll(&roll),
+        }
     }
 
     /// Adds the custom data of `response` to `actor`'s cache, then hands each point to the custom
@@ -720,6 +876,9 @@ impl Warmup {
         actor: &A,
         response: &dyn Any,
     ) -> anyhow::Result<()> {
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
         let Some(data) = response.downcast_ref::<Vec<CustomData>>() else {
             return Ok(());
         };
@@ -735,16 +894,22 @@ impl Warmup {
                 }
             }
         }
-        self.history(data.iter().cloned().map(Tick::Custom))
+        live.history(data.iter().cloned().map(Tick::Custom), &self.feeds)
     }
 
     /// Takes `data`, a live or replayed point of custom data, from the actor's `on_data`.
     ///
-    /// It treats the point as `on_quote` treats a quote, for the custom indicators (see `hold`). A
-    /// custom indicator reads custom data without failing.
+    /// Live, it treats the point as `on_quote` treats a quote, for the custom indicators (see
+    /// `hold`). On a replay, it hands `data` straight to the custom indicators.
     pub fn on_data(&self, data: &CustomData) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Custom(data.clone()))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live.hold.live(Tick::Custom(data.clone()), &self.feeds),
+            WarmupMode::Replay { .. } => {
+                self.feeds.handle_custom(data);
+                Ok(())
+            }
+        }
     }
 
     /// Hands the quotes of `response` to the tick indicators, from the actor's
@@ -755,7 +920,10 @@ impl Warmup {
     /// Returns an error if an indicator reading a tick fails, or if the merge goes past its bound
     /// or the series' history comes out of time order, ending the warmup incomplete.
     pub fn on_historical_quotes(&self, response: &[QuoteTick]) -> anyhow::Result<()> {
-        self.history(response.iter().copied().map(Tick::Quote))
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        live.history(response.iter().copied().map(Tick::Quote), &self.feeds)
     }
 
     /// Hands the trades of `response` over as `on_historical_quotes` hands over quotes.
@@ -765,82 +933,106 @@ impl Warmup {
     /// Returns an error if an indicator reading a tick fails, or if the merge goes past its bound,
     /// as `on_historical_quotes`.
     pub fn on_historical_trades(&self, response: &[TradeTick]) -> anyhow::Result<()> {
-        self.history(response.iter().copied().map(Tick::Trade))
+        let WarmupMode::Live(live) = &self.mode else {
+            return Ok(());
+        };
+        live.history(response.iter().copied().map(Tick::Trade), &self.feeds)
     }
 
     /// Takes `bar`, a live or replayed bar, from the actor's `on_bar`.
     ///
-    /// It treats the bar as `on_quote` treats a quote, for the bar indicators (see `hold`).
+    /// Live, it treats the bar as `on_quote` treats a quote, for the bar indicators (see `hold`).
+    /// On a replay, it hands `bar` straight to the bar indicators.
     ///
     /// # Errors
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_bar(&self, bar: &Bar) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Bar(*bar))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live.hold.live(Tick::Bar(*bar), &self.feeds),
+            WarmupMode::Replay { .. } => self.feeds.handle_bar(bar),
+        }
     }
 
-    /// Takes `quote`, a live quote, from the actor's `on_quote`.
+    /// Takes `quote`, a live or replayed quote, from the actor's `on_quote`.
     ///
-    /// The warmup holds it until the group has ended and drops it if the history holds it (see
-    /// `hold`). Then the tick indicators read it.
+    /// Live, the warmup holds it until the group has ended and drops it if the history holds it
+    /// (see `hold`), then hands it to the tick indicators. On a replay, it hands `quote` straight
+    /// to the tick indicators.
     ///
     /// # Errors
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Quote(*quote))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live.hold.live(Tick::Quote(*quote), &self.feeds),
+            WarmupMode::Replay { .. } => self.feeds.handle_quote(quote),
+        }
     }
 
-    /// Takes `trade`, a live trade, from the actor's `on_trade`, as `on_quote` does for a quote.
+    /// Takes `trade`, a live or replayed trade, from the actor's `on_trade`, as `on_quote` does
+    /// for a quote.
     ///
     /// # Errors
     ///
     /// Returns an error if an indicator reading it fails.
     pub fn on_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
-        // Temporary: the hold of live data, barents#16
-        self.hold.live(Tick::Trade(*trade))
+        match &self.mode {
+            // Temporary: the hold of live data, barents#16
+            WarmupMode::Live(live) => live.hold.live(Tick::Trade(*trade), &self.feeds),
+            WarmupMode::Replay { .. } => self.feeds.handle_trade(trade),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn holding(mut self, limit: usize) -> Self {
-        self.merge = Merge::new(limit);
+        if let WarmupMode::Live(live) = &mut self.mode {
+            live.merge = Merge::new(limit);
+        }
         self
     }
 
     /// Returns the cache config of a live node running the warmup (see `cache_config`).
     ///
+    /// On a replay, returns Nautilus' default cache config.
+    ///
     /// # Errors
     ///
     /// Returns an error if `cache_config` fails.
     pub fn cache_config(&self) -> anyhow::Result<CacheConfig> {
-        cache_config(&self.built(), self.length)
-    }
-
-    fn built(&self) -> Vec<BarType> {
-        self.bar_types
-            .iter()
-            .chain(&self.harness)
-            .copied()
-            .collect()
+        match &self.mode {
+            WarmupMode::Live(live) => cache_config(&live.built(), live.length),
+            WarmupMode::Replay { .. } => Ok(CacheConfig::default()),
+        }
     }
 }
 
 impl Debug for Warmup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(Warmup))
-            .field("start", &self.start)
-            .field("length", &self.length)
-            .field("bar_types", &self.bar_types)
-            .field("harness", &self.harness)
-            .field("ticks", &self.ticks)
-            .field("merge", &self.merge)
-            .field("hold", &self.hold)
-            .field("end", &self.end)
-            .field("group", &self.group)
-            .field("warming", &self.warming)
-            .finish()
+        match &self.mode {
+            WarmupMode::Live(live) => f
+                .debug_struct(stringify!(Warmup))
+                .field("mode", &"live")
+                .field("feeds", &self.feeds)
+                .field("length", &live.length)
+                .field("bar_types", &live.bar_types)
+                .field("harness", &live.harness)
+                .field("ticks", &live.ticks)
+                .field("merge", &live.merge)
+                .field("hold", &live.hold)
+                .field("end", &live.end)
+                .field("group", &live.group)
+                .field("warming", &live.warming)
+                .finish(),
+            WarmupMode::Replay { until, .. } => f
+                .debug_struct(stringify!(Warmup))
+                .field("mode", &"replay")
+                .field("feeds", &self.feeds)
+                .field("until", until)
+                .finish(),
+        }
     }
 }
 
@@ -875,7 +1067,12 @@ where
         .bar_types
         .iter()
         .partition(|bar_type| continuous.params(bar_type.instrument_id()).is_some());
-    let sources = requests(&others, &requirements.ticks, start, now);
+    let sources = DataRequirements {
+        bar_types: others,
+        ticks: requirements.ticks.clone(),
+        ..Default::default()
+    }
+    .source_slices(start, now);
     let mut requested = Vec::new();
 
     // Definitions first: the data engine takes an actor's commands in order and caches each
@@ -903,7 +1100,7 @@ where
         requested.push(Requested::of(id));
     }
 
-    for (slice, built) in sources {
+    for SourceSlice { slice, built } in sources {
         let SeriesSlice {
             series: source,
             from,
@@ -1055,74 +1252,20 @@ fn custom_request(series: &CustomSeries) -> anyhow::Result<(ClientId, Option<Par
     Ok((client, Some(params)))
 }
 
-fn undefined<A>(actor: &A, sources: &[(SeriesSlice, Vec<BarType>)]) -> Vec<InstrumentId>
+fn undefined<A>(actor: &A, sources: &[SourceSlice]) -> Vec<InstrumentId>
 where
     A: DataActor + DataActorNative,
 {
     let cache = actor.cache();
     let mut undefined: Vec<InstrumentId> = Vec::new();
 
-    for (slice, _) in sources {
-        let instrument_id = slice.series.instrument_id();
+    for source in sources {
+        let instrument_id = source.slice.series.instrument_id();
         if !undefined.contains(&instrument_id) && cache.instrument(&instrument_id).is_none() {
             undefined.push(instrument_id);
         }
     }
     undefined
-}
-
-/// Returns one slice request per series the bars of `bar_types` are built from (none on a root),
-/// then each contract slice over `[start, now]` for every tick series (`TransitionTable::slices`),
-/// merged so a contract declared beside its root is requested once.
-fn requests(
-    bar_types: &[BarType],
-    ticks: &[TickSeries],
-    start: Timestamp,
-    now: Timestamp,
-) -> Vec<(SeriesSlice, Vec<BarType>)> {
-    let mut built_by_source: Vec<(CatalogSeries, Vec<BarType>)> = Vec::new();
-    let mut slices: Vec<SeriesSlice> = Vec::new();
-
-    for (source, bar_type) in bar_sources(bar_types).zip(bar_types) {
-        // An external bar type is its own source, requested as it is, and builds nothing, as
-        // Nautilus aggregates into internal bar types alone.
-        let built = (source != CatalogSeries::Bars(*bar_type)).then_some(*bar_type);
-        match built_by_source.iter_mut().find(|(of, _)| *of == source) {
-            Some((_, of_source)) => of_source.extend(built),
-            None => {
-                slices.push(SeriesSlice {
-                    series: source.clone(),
-                    from: start,
-                    to: now,
-                });
-                built_by_source.push((source, built.into_iter().collect()));
-            }
-        }
-    }
-
-    for tick in ticks {
-        for slice in TransitionTable::of(tick.instrument_id, start, now).slices() {
-            slices.push(SeriesSlice {
-                series: CatalogSeries::Ticks(TickSeries {
-                    data: tick.data.clone(),
-                    instrument_id: slice.instrument_id,
-                }),
-                from: slice.from,
-                to: slice.to,
-            });
-        }
-    }
-
-    SeriesSlice::merged(slices)
-        .into_iter()
-        .map(|slice| {
-            let built = built_by_source
-                .iter()
-                .find(|(of, _)| *of == slice.series)
-                .map_or_else(Vec::new, |(_, built)| built.clone());
-            (slice, built)
-        })
-        .collect()
 }
 
 /// Splits `deltas`, from a response, into the batches the live stream carries.
@@ -1625,10 +1768,6 @@ mod tests {
             requested(&commands),
             [
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS")),
-                    vec![bars],
-                ),
-                (
                     CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "GCZ26.XCEC")),
                     vec![],
                 ),
@@ -1639,6 +1778,10 @@ mod tests {
                 (
                     CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC")),
                     vec![],
+                ),
+                (
+                    CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS")),
+                    vec![bars],
                 ),
             ]
         );
@@ -1723,16 +1866,16 @@ mod tests {
             requested(&commands),
             [
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS")),
-                    vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
-                ),
-                (
                     CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "GOLD-FUTURES.LSEDGE")),
                     vec![],
                 ),
                 (
                     CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "SXR8.IBIS")),
                     vec![],
+                ),
+                (
+                    CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS")),
+                    vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
                 ),
             ]
         );
@@ -1998,8 +2141,7 @@ mod tests {
     fn replayed_custom_data_goes_straight_to_the_custom_indicator() {
         let rows = Rc::new(Rows::default());
         let requirements = reading_us10y();
-        let warmup = Warmup::replayed(&requirements)
-            .feeding_custom(&requirements.custom, Rc::clone(&rows) as _);
+        let warmup = Warmup::replayed().feeding_custom(&requirements.custom, Rc::clone(&rows) as _);
         let (mut probe, _) = registered();
         warmup.start(&mut probe).unwrap();
 
@@ -2184,8 +2326,8 @@ mod tests {
             requested(&commands),
             vec![
                 (CatalogSeries::Bars(minutes), vec![composite]),
-                (CatalogSeries::Bars(bid), vec![]),
                 (CatalogSeries::Bars(ask), vec![]),
+                (CatalogSeries::Bars(bid), vec![]),
             ]
         );
     }
@@ -2305,19 +2447,26 @@ mod tests {
 
     #[rstest]
     fn a_replays_warmup_never_goes_on() {
-        let replayed = Warmup::replayed(&reading(&["SXR8.IBIS-1-HOUR-MID-INTERNAL"]));
+        let replayed = Warmup::replayed();
         let (mut probe, _) = registered();
 
         replayed.start(&mut probe).unwrap();
 
         assert!(!replayed.is_warming());
+        assert_eq!(replayed.cache_config().unwrap(), CacheConfig::default());
+        replayed
+            .on_data_response(
+                &probe,
+                &DataResponseEnvelope::terminal(UUID4::new(), Some("ignored".to_string())),
+            )
+            .unwrap();
     }
 
     #[rstest]
     fn a_backtest_warmup_stays_on_until_the_clock_reaches_deciding_from() {
         let start: Timestamp = "2026-08-10T14:30:00Z".parse().unwrap();
         let deciding_from = start + SignedDuration::from_hours(1);
-        let warmup = Warmup::backtest(&reading(&["SXR8.IBIS-1-HOUR-MID-INTERNAL"]), deciding_from);
+        let warmup = Warmup::backtest(deciding_from);
         let mut probe = Probe {
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(StrategyId::from("PROBE-001")),
@@ -2646,7 +2795,7 @@ mod tests {
         let ticks = Rc::new(Ticks::default());
         let books = Rc::new(Books::default());
         let requirements = reading_ticks(&[], vec![tick(NautilusDataType::QuoteTick, XAU)]);
-        let replayed = Warmup::replayed(&requirements)
+        let replayed = Warmup::replayed()
             .feeding_ticks(
                 &requirements.ticks,
                 Rc::clone(&ticks) as SharedActorIndicator,
@@ -3490,11 +3639,7 @@ mod tests {
     #[rstest]
     fn a_replays_bars_reach_the_features_as_they_come() {
         let log = Rc::new(Log::default());
-        let (replayed, _probe, _) = logging_with(
-            Warmup::replayed(&bars_and_trades()),
-            &bars_and_trades(),
-            &log,
-        );
+        let (replayed, _probe, _) = logging_with(Warmup::replayed(), &bars_and_trades(), &log);
 
         replayed.on_bar(&hour_bar("14:00:00")).unwrap();
 
@@ -3974,5 +4119,27 @@ mod tests {
                 format!("roll:{}->{}", live_roll.pre, live_roll.post),
             ]
         );
+    }
+
+    #[rstest]
+    fn a_replay_passes_rolls_and_trades_straight_to_fed_indicators() {
+        let log = Rc::new(RollSequence::default());
+        let ticks = Rc::new(Ticks::default());
+        let replayed = Warmup::replayed()
+            .feeding_ticks(&[], Rc::clone(&ticks) as SharedActorIndicator)
+            .feeding_rolls(Rc::clone(&log) as Rc<dyn RollIndicator>);
+        let (mut probe, _) = registered();
+        let now = probe.clock().utc_now();
+        replayed.start(&mut probe).unwrap();
+
+        let roll = Transition::after(InstrumentId::from("GC.XCEC"), now).unwrap();
+        replayed.on_roll(roll);
+        replayed.on_trade(&trade("14:30:01", "14:30:01")).unwrap();
+
+        assert_eq!(
+            *log.events.borrow(),
+            [format!("roll:{}->{}", roll.pre, roll.post)]
+        );
+        assert_eq!(ticks.read.borrow().len(), 1);
     }
 }

@@ -258,11 +258,11 @@ impl Backtest {
     /// (`DataRequirements::option_slices`).
     fn series(&self) -> anyhow::Result<Vec<SeriesSlice>> {
         let (from, to) = (self.start, self.end);
-        let catalog = ParquetDataCatalog::builder()
+        let mut catalog = ParquetDataCatalog::builder()
             .uri(&self.catalog)
             .build()
             .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
-        let stored = |series: &SeriesSlice| {
+        let stored = |catalog: &ParquetDataCatalog, series: &SeriesSlice| {
             let (data_type, identifier) = &series.series.key();
             catalog
                 .query_last_timestamp(&data_type.clone().into(), Some(identifier))
@@ -289,14 +289,6 @@ impl Backtest {
                 })
                 .collect()
         };
-        let read = |bar_types: Vec<BarType>, ticks: Vec<TickSeries>| {
-            DataRequirements {
-                bar_types,
-                ticks,
-                ..Default::default()
-            }
-            .slices(from, to)
-        };
         let bar_instruments: Vec<InstrumentId> = self
             .requirements
             .bar_types
@@ -306,7 +298,7 @@ impl Backtest {
         let mut books = Vec::new();
 
         for book in of(NautilusDataType::OrderBookDepth, &bar_instruments) {
-            if stored(&book)? {
+            if stored(&catalog, &book)? {
                 books.push(book);
             }
         }
@@ -316,13 +308,13 @@ impl Backtest {
             NautilusDataType::FundingRateUpdate,
             &self.requirements.instrument_ids(),
         ) {
-            if stored(&rate)? {
+            if stored(&catalog, &rate)? {
                 funding.push(rate);
             }
         }
         let mut built = Vec::new();
 
-        for bar_type in &self.requirements.bar_types {
+        for &bar_type in &self.requirements.bar_types {
             let has_book = of(
                 NautilusDataType::OrderBookDepth,
                 &[bar_type.instrument_id()],
@@ -330,27 +322,25 @@ impl Backtest {
             .iter()
             .any(|book| books.iter().any(|stored| stored.series == book.series));
             let mut has_source = false;
-            for source in read(vec![*bar_type], vec![]) {
-                has_source |= stored(&source)?;
+            for source in CatalogSeries::of_bar(bar_type).slices(from, to) {
+                has_source |= stored(&catalog, &source)?;
             }
 
             if has_source || !has_book {
-                built.push(*bar_type);
+                built.push(bar_type);
             }
         }
-        let mut catalog = ParquetDataCatalog::builder()
-            .uri(&self.catalog)
-            .build()
-            .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
         let options = self
             .requirements
             .option_slices(&mut catalog, self.start, self.end)?;
+        let read = DataRequirements {
+            bar_types: built,
+            ticks: self.requirements.ticks.clone(),
+            ..Default::default()
+        }
+        .slices(from, to);
         Ok(SeriesSlice::merged(
-            read(built, self.requirements.ticks.clone())
-                .into_iter()
-                .chain(books)
-                .chain(funding)
-                .chain(options),
+            read.into_iter().chain(books).chain(funding).chain(options),
         ))
     }
 }
