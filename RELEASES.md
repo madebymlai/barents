@@ -4,7 +4,7 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
-- Changed `Warmup::backtest` and `Warmup::replayed` to drop `&DataRequirements`, and replaced `Targets` setter pass-throughs with `Targets::setter`
+- Changed `Warmup::{backtest,replayed}` to drop `&DataRequirements` and removed `Targets` setter pass-throughs; drop the arg and use `Targets::setter`
 - Changed `catalog::NodeClient` to take `book_depth: Option<NonZeroUsize>` and moved `venues::ib::option_venues` to `venues::option_venues`; update callers
 - Changed `Backtest` to hold `DataRequirements`, folded `run_after_warmup` into `run`, and rejected non-zero warmup in `run_dataset`; update `Backtest` callers
 - Changed `Dataset` and `Training` replay hooks to take `ReplaySpan`, removing `warmup` getters; read `span.deciding_from` or call `dataset::replay`
