@@ -140,7 +140,7 @@ impl CTraderSession {
     /// - The account is not hedging.
     /// - Its deposit asset is one Nautilus does not know.
     pub async fn check_account(&self) -> anyhow::Result<()> {
-        self.account().await.map(|_| ())
+        self.fetch_account_and_assets().await.map(|_| ())
     }
 
     async fn fetch_trader(&self) -> anyhow::Result<ProtoOaTraderRes> {
@@ -181,12 +181,6 @@ impl CTraderSession {
         Ok((account, trader.trader.leverage_in_cents, assets))
     }
 
-    pub(crate) async fn account(&self) -> anyhow::Result<CTraderAccount> {
-        self.fetch_account_and_assets()
-            .await
-            .map(|(account, _, _)| account)
-    }
-
     /// Validates the account and loads the symbols of `ids` without repeating the trader or asset
     /// requests.
     pub(crate) async fn account_and_symbols(
@@ -197,7 +191,17 @@ impl CTraderSession {
             parse::ensure_on(id, self.venue)?;
         }
         let (account, account_leverage, assets) = self.fetch_account_and_assets().await?;
-        let symbols = self.symbols_with(ids, &assets, account_leverage).await?;
+        let (asset_classes, symbol_categories, list) = self.fetch_symbol_catalog().await?;
+        let symbols = self
+            .resolve_symbols(
+                ids,
+                &assets,
+                account_leverage,
+                asset_classes,
+                symbol_categories,
+                list,
+            )
+            .await?;
         Ok((account, symbols))
     }
 
@@ -446,24 +450,6 @@ impl CTraderSession {
             ids,
             &assets,
             trader.trader.leverage_in_cents,
-            asset_classes,
-            symbol_categories,
-            list,
-        )
-        .await
-    }
-
-    async fn symbols_with(
-        &self,
-        ids: &[InstrumentId],
-        assets: &HashMap<i64, ProtoOaAsset>,
-        account_leverage: Option<u32>,
-    ) -> anyhow::Result<Vec<CTraderSymbol>> {
-        let (asset_classes, symbol_categories, list) = self.fetch_symbol_catalog().await?;
-        self.resolve_symbols(
-            ids,
-            assets,
-            account_leverage,
             asset_classes,
             symbol_categories,
             list,
