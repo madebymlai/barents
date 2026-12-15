@@ -64,7 +64,6 @@ use nautilus_core::{
 };
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControl,
-    execution::failure::CommandFailure,
     task::{TaskGroup, TaskRef},
 };
 use nautilus_model::{
@@ -72,16 +71,20 @@ use nautilus_model::{
     enums::{AccountType, ContingencyType, OmsType, OrderType, TimeInForce},
     events::{AccountState, OrderDeniedReason},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue,
+        VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Price, Quantity},
+    types::{AccountBalance, MarginBalance},
 };
 
 use self::{
-    dispatch::{Dispatch, Output, Role, Want},
+    dispatch::{
+        CachedLeg, CachedProtections, CancelInput, Dispatch, Output, PreparedRequest,
+        PreparedTrade, Role,
+    },
     orders::{Leg, Placement, Protection, Tag, parse_protection_id},
     reports::{Reports, explained, open_volumes},
 };
@@ -89,8 +92,8 @@ use super::{
     common::{
         account::CTraderAccount,
         messages::{
-            ProtoOaAmendOrderReq, ProtoOaAmendPositionSltpReq, ProtoOaCancelOrderReq, ProtoOaDeal,
-            ProtoOaOrder, ProtoOaOrderStatus, ProtoOaOrderType, ProtoOaReconcileRes, TradeRequest,
+            ProtoOaDeal, ProtoOaOrder, ProtoOaOrderStatus, ProtoOaOrderType, ProtoOaReconcileRes,
+            TradeRequest,
         },
     },
     config::{CTraderConnection, CTraderCredential},
@@ -229,8 +232,7 @@ impl CTraderExecutionClient {
         .await?;
         let opened = async {
             let trades = session.trade_events()?;
-            let account = session.account().await?;
-            let symbols = session.symbols(&self.instrument_ids).await?;
+            let (account, symbols) = session.account_and_symbols(&self.instrument_ids).await?;
             let open = session.reconcile().await?;
             let (balances, margins) = account.state(&open.position)?;
             Ok::<_, anyhow::Error>((trades, account, symbols, balances, margins))
@@ -564,13 +566,18 @@ impl CTraderExecutionClient {
         });
     }
 
-    fn fail_now(&self, session: &Session, tag: Tag, command_id: UUID4, reason: String) {
-        let commands = [(tag.client_order_id(), command_id)];
-        let outputs =
-            session
-                .dispatch()
-                .fail(tag, &commands, CommandFailure::NotSent(reason), self.now());
-        emit(&self.emitter, outputs);
+    fn send_prepared(&self, session: &Session, trade: PreparedTrade) {
+        match trade.request {
+            PreparedRequest::AmendOrder(request) => {
+                self.send(session, request, trade.tag, trade.commands);
+            }
+            PreparedRequest::AmendPositionSltp(request) => {
+                self.send(session, request, trade.tag, trade.commands);
+            }
+            PreparedRequest::CancelOrder(request) => {
+                self.send(session, request, trade.tag, trade.commands);
+            }
+        }
     }
 
     fn symbol_id(session: &Session, instrument_id: InstrumentId) -> Result<i64, OrderDeniedReason> {
@@ -581,14 +588,13 @@ impl CTraderExecutionClient {
             .ok_or(OrderDeniedReason::InstrumentNotFound { instrument_id })
     }
 
-    fn place(
+    fn build_placement(
         &self,
         session: &Session,
         order: &OrderAny,
         cmd_position: Option<PositionId>,
         protection: Protection,
-        role: Role,
-    ) -> Result<(), OrderDeniedReason> {
+    ) -> Result<Placement, OrderDeniedReason> {
         let symbol_id = Self::symbol_id(session, order.instrument_id())?;
         let position = match cmd_position {
             Some(id) => Some(
@@ -599,14 +605,27 @@ impl CTraderExecutionClient {
             ),
             None => None,
         };
-        let placement = orders::placement(order, symbol_id, position.as_ref(), protection)?;
-        session.dispatch().track(order, role);
-        self.emitter.emit_order_submitted(order);
-        let id = order.client_order_id();
+        orders::placement(order, symbol_id, position.as_ref(), protection)
+    }
+
+    fn send_placement(&self, session: &Session, id: ClientOrderId, placement: Placement) {
         match placement {
             Placement::New(request) => self.send(session, request, Tag::New(id), Vec::new()),
             Placement::Close(request) => self.send(session, request, Tag::Close(id), Vec::new()),
         }
+    }
+
+    fn place(
+        &self,
+        session: &Session,
+        order: &OrderAny,
+        cmd_position: Option<PositionId>,
+    ) -> Result<(), OrderDeniedReason> {
+        let placement =
+            self.build_placement(session, order, cmd_position, Protection::default())?;
+        session.dispatch().track(order, Role::Order);
+        self.emitter.emit_order_submitted(order);
+        self.send_placement(session, order.client_order_id(), placement);
         Ok(())
     }
 
@@ -631,7 +650,7 @@ impl CTraderExecutionClient {
             return Err(unsupported("cTrader takes a bracket of one entry"));
         };
         let mut protection = Protection::default();
-        let (mut stop_loss, mut take_profit) = (None, None);
+        let (mut stop_loss, mut take_profit): (Option<&OrderAny>, Option<&OrderAny>) = (None, None);
 
         for leg in orders
             .iter()
@@ -647,11 +666,11 @@ impl CTraderExecutionClient {
                 && leg.quantity() == entry.quantity();
             match leg.order_type() {
                 OrderType::StopMarket if protects && stop_loss.is_none() => {
-                    stop_loss = Some(leg.client_order_id());
+                    stop_loss = Some(leg);
                     protection.stop_loss = leg.trigger_price();
                 }
                 OrderType::Limit if protects && take_profit.is_none() => {
-                    take_profit = Some(leg.client_order_id());
+                    take_profit = Some(leg);
                     protection.take_profit = leg.price();
                 }
                 _ => {
@@ -662,172 +681,59 @@ impl CTraderExecutionClient {
                 }
             }
         }
-        let role = Role::Entry {
-            stop_loss,
-            take_profit,
-            position: None,
-        };
+        let placement = self.build_placement(session, entry, cmd_position, protection)?;
+        session
+            .dispatch()
+            .track_bracket(entry, stop_loss, take_profit);
+        self.emitter.emit_order_submitted(entry);
 
         for leg in orders
             .iter()
             .filter(|o| o.client_order_id() != entry.client_order_id())
         {
-            let kind = if Some(leg.client_order_id()) == stop_loss {
-                Leg::StopLoss
-            } else {
-                Leg::TakeProfit
-            };
-            session.dispatch().track(
-                leg,
-                Role::Leg {
-                    entry: entry.client_order_id(),
-                    leg: kind,
-                },
-            );
+            self.emitter.emit_order_submitted(leg);
         }
-        let placed = self.place(session, entry, cmd_position, protection, role);
-        if placed.is_ok() {
-            for leg in orders
-                .iter()
-                .filter(|o| o.client_order_id() != entry.client_order_id())
-            {
-                self.emitter.emit_order_submitted(leg);
-            }
-        }
-        placed
+        self.send_placement(session, entry.client_order_id(), placement);
+        Ok(())
     }
 
     fn cached_order(&self, id: &ClientOrderId) -> Option<OrderAny> {
         self.core.cache().order_owned(id)
     }
 
-    /// Returns the protection's price.
-    ///
-    /// That is the change the dispatch wants, else the cached price. Returns `None` if the
-    /// protection is not open in the cache.
-    fn asked_protection(&self, session: &Session, position: i64, leg: Leg) -> Option<Price> {
-        let venue = orders::protection_id(position, leg);
+    fn cached_protections(&self, position: i64) -> CachedProtections {
         let cache = self.core.cache();
-        let id = cache.client_order_id(&venue)?;
-        let order = cache.order(id)?;
-        if order.is_closed() {
-            return None;
-        }
-
-        match session.dispatch().wanted(*id) {
-            Some(Want::Move(price)) => Some(price),
-            Some(Want::Remove) => None,
-            None => match leg {
-                Leg::StopLoss => order.trigger_price(),
-                Leg::TakeProfit => order.price(),
-            },
-        }
-    }
-
-    fn amend_protections(&self, session: &Session, position: i64) -> ProtoOaAmendPositionSltpReq {
-        let price = |leg| self.asked_protection(session, position, leg);
-        ProtoOaAmendPositionSltpReq {
-            position_id: position,
-            stop_loss: price(Leg::StopLoss).map(|p| p.as_f64()),
-            take_profit: price(Leg::TakeProfit).map(|p| p.as_f64()),
-            ..Default::default()
-        }
-    }
-
-    fn amend_order(
-        order: &OrderAny,
-        venue: i64,
-        quantity: Quantity,
-        price: Option<Price>,
-        trigger_price: Option<Price>,
-        protection: Protection,
-    ) -> Result<ProtoOaAmendOrderReq, OrderDeniedReason> {
-        let mut request = ProtoOaAmendOrderReq {
-            order_id: venue,
-            volume: Some(orders::volume(quantity)?),
-            stop_loss: protection.stop_loss.map(|p| p.as_f64()),
-            take_profit: protection.take_profit.map(|p| p.as_f64()),
-            ..Default::default()
+        let read = |leg: Leg| {
+            let venue = orders::protection_id(position, leg);
+            let id = *cache.client_order_id(&venue)?;
+            let order = cache.order(&id)?;
+            (!order.is_closed()).then(|| CachedLeg {
+                id,
+                price: leg.price(&order),
+            })
         };
-
-        match order.order_type() {
-            OrderType::Limit => request.limit_price = price.or(order.price()).map(|p| p.as_f64()),
-            OrderType::StopMarket => {
-                request.stop_price = trigger_price.or(order.trigger_price()).map(|p| p.as_f64());
-                request.set_stop_trigger_method(orders::trigger_method(order.trigger_type())?);
-            }
-            _ => {}
+        CachedProtections {
+            stop_loss: read(Leg::StopLoss),
+            take_profit: read(Leg::TakeProfit),
         }
-        Ok(request)
     }
 
     fn modify(&self, session: &Session, cmd: &ModifyOrder) -> Result<(), String> {
         let id = cmd.client_order_id;
-        let commands = || vec![(id, cmd.command_id)];
         let order = self
             .cached_order(&id)
             .ok_or_else(|| format!("{id} is not in the cache"))?;
-        session.dispatch().adopt(&order);
-        let venue = cmd.venue_order_id.or(order.venue_order_id());
-        if let Some((position, leg)) = venue.and_then(parse_protection_id) {
-            if cmd.quantity.is_some_and(|q| q != order.quantity()) {
-                return Err(
-                    "a protection covers its whole position: its quantity is the \
-                            position's"
-                        .to_owned(),
-                );
-            }
-            let price = match leg {
-                Leg::StopLoss => cmd.trigger_price,
-                Leg::TakeProfit => cmd.price,
-            };
-            let price = price
-                .or(leg_price(&order, leg))
-                .ok_or("no price to move to")?;
-            session.dispatch().want(id, Want::Move(price));
-            let request = self.amend_protections(session, position);
-            self.send(session, request, Tag::Protect(id), commands());
-            return Ok(());
-        }
-        let tracked_role = session.dispatch().tracked(id).map(|t| t.role);
-        if let Some(Role::Leg { entry, leg }) = tracked_role {
-            let entry_order = self
-                .cached_order(&entry)
-                .ok_or_else(|| format!("the entry {entry} is not in the cache"))?;
-            let entry_venue = pending_venue_id(&entry_order)?;
-            let price = match leg {
-                Leg::StopLoss => cmd.trigger_price,
-                Leg::TakeProfit => cmd.price,
-            };
-            let price = price
-                .or(leg_price(&order, leg))
-                .ok_or("no price to move to")?;
-            session.dispatch().want(id, Want::Move(price));
-            let protection = session.dispatch().protection(entry);
-            let request = Self::amend_order(
-                &entry_order,
-                entry_venue,
-                entry_order.quantity(),
-                None,
-                None,
-                protection,
-            )
-            .map_err(|e| e.to_string())?;
-            self.send(session, request, Tag::Protect(id), commands());
-            return Ok(());
-        }
-        let venue = pending_venue_id(&order)?;
-        let protection = session.dispatch().protection(id);
-        let request = Self::amend_order(
-            &order,
-            venue,
-            cmd.quantity.unwrap_or(order.quantity()),
-            cmd.price,
-            cmd.trigger_price,
-            protection,
-        )
-        .map_err(|e| e.to_string())?;
-        self.send(session, request, Tag::Amend(id), commands());
+        let entry = order.parent_order_id().and_then(|p| self.cached_order(&p));
+        let cached_protections = cmd
+            .venue_order_id
+            .or(order.venue_order_id())
+            .and_then(parse_protection_id)
+            .map_or_default(|(position, _)| self.cached_protections(position));
+        let trade =
+            session
+                .dispatch()
+                .prepare_modify(&order, cmd, entry.as_ref(), cached_protections)?;
+        self.send_prepared(session, trade);
         Ok(())
     }
 
@@ -835,62 +741,55 @@ impl CTraderExecutionClient {
     ///
     /// A pending order is cancelled by its id. Protections are cancelled by one amendment of their
     /// position each. A pending entry's protections are cancelled by its amendment.
-    fn cancel(&self, session: &Session, cancels: &[(ClientOrderId, UUID4)]) {
-        let mut protections: HashMap<i64, Vec<(ClientOrderId, UUID4)>> = HashMap::new();
-
-        for &(id, command_id) in cancels {
-            let outcome = (|| {
-                let order = self
-                    .cached_order(&id)
-                    .ok_or_else(|| format!("{id} is not in the cache"))?;
-                session.dispatch().adopt(&order);
-                if let Some((position, _)) = order.venue_order_id().and_then(parse_protection_id) {
-                    session.dispatch().want(id, Want::Remove);
-                    protections
-                        .entry(position)
-                        .or_default()
-                        .push((id, command_id));
-                    return Ok(());
+    fn cancel(&self, session: &Session, targets: Vec<CancelTarget>) {
+        let inputs: Vec<CancelInput> = targets
+            .into_iter()
+            .map(|target| {
+                let order = target
+                    .order
+                    .or_else(|| self.cached_order(&target.client_order_id));
+                let entry = order
+                    .as_ref()
+                    .and_then(Order::parent_order_id)
+                    .and_then(|p| self.cached_order(&p));
+                let cached_protections = target
+                    .venue_order_id
+                    .or(order.as_ref().and_then(OrderAny::venue_order_id))
+                    .and_then(parse_protection_id)
+                    .map_or_default(|(position, _)| self.cached_protections(position));
+                CancelInput {
+                    strategy_id: target.strategy_id,
+                    instrument_id: target.instrument_id,
+                    client_order_id: target.client_order_id,
+                    venue_order_id: target.venue_order_id,
+                    command_id: target.command_id,
+                    order,
+                    entry,
+                    cached_protections,
                 }
+            })
+            .collect();
+        let prepared = session.dispatch().prepare_cancels(&inputs);
 
-                // Bound first: the dispatch's lock must not outlive it
-                let tracked_role = session.dispatch().tracked(id).map(|t| t.role);
-                if let Some(Role::Leg { entry, .. }) = tracked_role {
-                    let entry_order = self
-                        .cached_order(&entry)
-                        .ok_or_else(|| format!("the entry {entry} is not in the cache"))?;
-                    let venue = pending_venue_id(&entry_order)?;
-                    session.dispatch().want(id, Want::Remove);
-                    let protection = session.dispatch().protection(entry);
-                    let request = Self::amend_order(
-                        &entry_order,
-                        venue,
-                        entry_order.quantity(),
-                        None,
-                        None,
-                        protection,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    self.send(session, request, Tag::Unprotect(id), vec![(id, command_id)]);
-                    return Ok(());
-                }
-                let venue = pending_venue_id(&order)?;
-                let request = ProtoOaCancelOrderReq {
-                    order_id: venue,
-                    ..Default::default()
-                };
-                self.send(session, request, Tag::Cancel(id), vec![(id, command_id)]);
-                Ok::<_, String>(())
-            })();
-
-            if let Err(reason) = outcome {
-                self.fail_now(session, Tag::Cancel(id), command_id, reason);
-            }
+        for denied in prepared.denied {
+            log::warn!(
+                "cancel of {} not sent: {}",
+                denied.client_order_id,
+                denied.reason
+            );
+            self.emitter.emit_order_cancel_denied_event(
+                denied.strategy_id,
+                denied.instrument_id,
+                denied.client_order_id,
+                denied.venue_order_id,
+                &denied.reason,
+                self.now(),
+                Some(denied.command_id),
+            );
         }
 
-        for (position, legs) in protections {
-            let request = self.amend_protections(session, position);
-            self.send(session, request, Tag::Unprotect(legs[0].0), legs);
+        for trade in prepared.trades {
+            self.send_prepared(session, trade);
         }
     }
 
@@ -943,6 +842,28 @@ struct CachedOpen {
     opened: i64,
 }
 
+struct CancelTarget {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: Option<VenueOrderId>,
+    command_id: UUID4,
+    order: Option<OrderAny>,
+}
+
+impl From<&CancelOrder> for CancelTarget {
+    fn from(cmd: &CancelOrder) -> Self {
+        Self {
+            strategy_id: cmd.strategy_id,
+            instrument_id: cmd.instrument_id,
+            client_order_id: cmd.client_order_id,
+            venue_order_id: cmd.venue_order_id,
+            command_id: cmd.command_id,
+            order: None,
+        }
+    }
+}
+
 #[expect(clippy::large_enum_variant, reason = "one per query, consumed at once")]
 enum Held {
     Order(OrderStatusReport, Vec<FillReport>),
@@ -955,26 +876,6 @@ fn is_order(order: &ProtoOaOrder, id: ClientOrderId, close: &str) -> bool {
         .client_order_id
         .as_deref()
         .is_some_and(|c| c == id.as_str() || c == close)
-}
-
-fn leg_price(order: &OrderAny, leg: Leg) -> Option<Price> {
-    match leg {
-        Leg::StopLoss => order.trigger_price(),
-        Leg::TakeProfit => order.price(),
-    }
-}
-
-fn pending_venue_id(order: &OrderAny) -> Result<i64, String> {
-    order
-        .venue_order_id()
-        .and_then(|v| v.as_str().parse().ok())
-        .ok_or_else(|| {
-            format!(
-                "{} is not yet accepted by {}",
-                order.client_order_id(),
-                order.instrument_id().venue
-            )
-        })
 }
 
 fn emit(emitter: &ExecutionEventEmitter, outputs: Vec<Output>) {
@@ -1168,13 +1069,7 @@ impl ExecutionClient for CTraderExecutionClient {
             return Ok(());
         }
 
-        if let Err(denied) = self.place(
-            session,
-            &order,
-            cmd.position_id,
-            Protection::default(),
-            Role::Order,
-        ) {
+        if let Err(denied) = self.place(session, &order, cmd.position_id) {
             self.emitter.emit_order_denied(&order, &denied.to_string());
         }
         Ok(())
@@ -1196,13 +1091,7 @@ impl ExecutionClient for CTraderExecutionClient {
 
         if orders.iter().all(|o| o.contingency_type().is_none()) {
             for order in &orders {
-                if let Err(denied) = self.place(
-                    session,
-                    order,
-                    cmd.position_id,
-                    Protection::default(),
-                    Role::Order,
-                ) {
+                if let Err(denied) = self.place(session, order, cmd.position_id) {
                     self.emitter.emit_order_denied(order, &denied.to_string());
                 }
             }
@@ -1237,13 +1126,13 @@ impl ExecutionClient for CTraderExecutionClient {
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let session = self.session()?;
-        self.cancel(session, &[(cmd.client_order_id, cmd.command_id)]);
+        self.cancel(session, vec![CancelTarget::from(&cmd)]);
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let session = self.session()?;
-        let cancels: Vec<(ClientOrderId, UUID4)> = self
+        let cancels: Vec<CancelTarget> = self
             .core
             .cache()
             .orders_open(
@@ -1254,20 +1143,23 @@ impl ExecutionClient for CTraderExecutionClient {
                 cmd.order_side,
             )
             .iter()
-            .map(|order| (order.client_order_id(), cmd.command_id))
+            .map(|order| CancelTarget {
+                strategy_id: order.strategy_id(),
+                instrument_id: order.instrument_id(),
+                client_order_id: order.client_order_id(),
+                venue_order_id: order.venue_order_id(),
+                command_id: cmd.command_id,
+                order: Some((*order).clone()),
+            })
             .collect();
-        self.cancel(session, &cancels);
+        self.cancel(session, cancels);
         Ok(())
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
         let session = self.session()?;
-        let cancels: Vec<(ClientOrderId, UUID4)> = cmd
-            .cancels
-            .iter()
-            .map(|c| (c.client_order_id, c.command_id))
-            .collect();
-        self.cancel(session, &cancels);
+        let cancels = cmd.cancels.iter().map(CancelTarget::from).collect();
+        self.cancel(session, cancels);
         Ok(())
     }
 
@@ -1668,23 +1560,19 @@ mod tests {
         common::messages::{
             Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountAuthRes,
             ProtoOaAccountDisconnectEvent, ProtoOaAccountType, ProtoOaApplicationAuthReq,
-            ProtoOaAssetClassListReq, ProtoOaAssetClassListRes, ProtoOaAssetListReq,
-            ProtoOaAssetListRes, ProtoOaClosePositionDetail, ProtoOaDeal,
+            ProtoOaAssetListReq, ProtoOaClosePositionDetail, ProtoOaDeal,
             ProtoOaDealListByPositionIdReq, ProtoOaDealListByPositionIdRes, ProtoOaDealListReq,
             ProtoOaDealListRes, ProtoOaDealStatus, ProtoOaErrorRes, ProtoOaOrder,
             ProtoOaOrderListReq, ProtoOaOrderListRes, ProtoOaOrderStatus,
             ProtoOaOrderTriggerMethod, ProtoOaOrderType, ProtoOaPosition, ProtoOaPositionStatus,
-            ProtoOaReconcileReq, ProtoOaReconcileRes, ProtoOaRefreshTokenReq, ProtoOaSymbolByIdReq,
-            ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListReq, ProtoOaSymbolCategoryListRes,
-            ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTimeInForce, ProtoOaTradeData,
-            ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
+            ProtoOaReconcileReq, ProtoOaReconcileRes, ProtoOaRefreshTokenReq, ProtoOaTimeInForce,
+            ProtoOaTradeData, ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
         },
         data::CTraderDataClient,
         testing::{
-            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, APPLICATION_AUTH_REFUSED,
-            ASSET_CLASS_LIST_RES, ASSET_LIST_RES, Action, CLIENT, DEAL_LIST_RES_EMPTY,
-            RECONCILE_RES_EMPTY, Received, SYMBOL_BY_ID_RES, SYMBOL_CATEGORY_LIST_RES,
-            SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, event, replay, reply, token_refused,
+            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, Action, CLIENT,
+            DEAL_LIST_RES_EMPTY, RECONCILE_RES_EMPTY, Received, TRADER_RES, VENUE, accept_auth,
+            bootstrap_answer, event, replay, reply, token_refused,
         },
     };
 
@@ -1748,29 +1636,17 @@ mod tests {
             {
                 return trades(request);
             }
+
+            if request.payload_type == ProtoOaTraderReq::TYPE
+                && let Some(trader) = &venue.trader
+            {
+                return vec![reply(request, trader)];
+            }
+
+            if let Some(action) = bootstrap_answer(request) {
+                return vec![action];
+            }
             let answer = match request.payload_type {
-                t if t == ProtoOaAssetListReq::TYPE => {
-                    replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
-                }
-                t if t == ProtoOaAssetClassListReq::TYPE => {
-                    replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
-                }
-                t if t == ProtoOaSymbolCategoryListReq::TYPE => {
-                    replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
-                }
-                t if t == ProtoOaSymbolsListReq::TYPE => {
-                    replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)
-                }
-                t if t == ProtoOaSymbolByIdReq::TYPE => {
-                    replay::<ProtoOaSymbolByIdRes>(request, SYMBOL_BY_ID_RES)
-                }
-                t if t == crate::common::messages::ProtoOaGetDynamicLeverageByIdReq::TYPE => {
-                    testing::dynamic_leverage_answer(request)
-                }
-                t if t == ProtoOaTraderReq::TYPE => match &venue.trader {
-                    Some(trader) => reply(request, trader),
-                    None => replay::<ProtoOaTraderRes>(request, TRADER_RES),
-                },
                 t if t == ProtoOaReconcileReq::TYPE => match &venue.reconcile {
                     _ if venue.reconcile_takes.is_some() => {
                         let (clock, answered) = venue.reconcile_takes.unwrap();
@@ -2216,6 +2092,29 @@ mod tests {
         );
         assert!(client.is_connected());
         assert!(client.get_account().is_some());
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connecting_requests_account_and_assets_once() {
+        let (mut client, cache, mut events, received, _tokens) = started(Script::default());
+
+        connect(&mut client, &mut events, &cache).await;
+
+        let (traders, assets) = {
+            let frames = received.lock().unwrap();
+            let traders = frames
+                .iter()
+                .filter(|(_, f)| f.payload_type == ProtoOaTraderReq::TYPE)
+                .count();
+            let assets = frames
+                .iter()
+                .filter(|(_, f)| f.payload_type == ProtoOaAssetListReq::TYPE)
+                .count();
+            (traders, assets)
+        };
+        assert_eq!(traders, 1, "expected one ProtoOaTraderReq on connect");
+        assert_eq!(assets, 1, "expected one ProtoOaAssetListReq on connect");
         client.disconnect().await.unwrap();
     }
 
@@ -4625,6 +4524,73 @@ mod tests {
                 OrderDeniedReason::UnsupportedTimeInForce(lasting).to_string()
             );
             assert!(node.requests::<ProtoOaNewOrderReq>().is_empty());
+            node.client.disconnect().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_bracket_whose_entry_is_denied_leaves_no_orphan_legs() {
+            let mut node = Node::start(|_| vec![]).await;
+            let mut entry_builder = order(OrderType::Market, "PROBE-1", OrderSide::Buy, 1);
+            entry_builder.time_in_force(TimeInForce::Fok);
+            let [entry, stop_loss, take_profit] =
+                bracket_on(entry_builder, "PROBE-1", "3992.78", "4052.78");
+
+            node.submit_list(&[&entry, &stop_loss, &take_profit]);
+
+            let events = node.order_events(3).await;
+            assert_eq!(
+                kinds(&events),
+                [
+                    row("PROBE-1", "denied"),
+                    row("PROBE-1-SL", "denied"),
+                    row("PROBE-1-TP", "denied"),
+                ]
+            );
+            assert!(node.requests::<ProtoOaNewOrderReq>().is_empty());
+
+            // Modifying the denied leg must not route through an orphaned Role::Leg pointing at PROBE-1.
+            node.modify("PROBE-1-SL", None, Some(Price::from("3982.78")));
+            let events = node.order_events(1).await;
+            let [OrderEventAny::ModifyDenied(denied)] = events.as_slice() else {
+                panic!("not a modify denial: {events:?}");
+            };
+            assert!(
+                denied.reason.as_str().contains("PROBE-1-SL"),
+                "reason should name the leg itself, not an orphaned entry: {}",
+                denied.reason
+            );
+            node.client.disconnect().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_cancel_of_an_order_not_in_the_cache_is_denied_by_its_command() {
+            let mut node = Node::start(|_| vec![]).await;
+            let command_id = UUID4::new();
+
+            node.client
+                .cancel_order(CancelOrder::new(
+                    TraderId::from("BARENTS-001"),
+                    Some(ClientId::from(CLIENT)),
+                    StrategyId::from(STRATEGY),
+                    InstrumentId::from(XAUUSD),
+                    ClientOrderId::from("MISSING-1"),
+                    None,
+                    command_id,
+                    node.client.now(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+
+            let event = tokio::time::timeout(Duration::from_secs(10), node.events.recv())
+                .await
+                .expect("no execution event within 10 s")
+                .expect("the execution events ended");
+            let ExecutionEvent::Order(OrderEventAny::CancelDenied(denied)) = event else {
+                panic!("not a cancel denial: {event:?}");
+            };
+            assert_eq!(denied.client_order_id, ClientOrderId::from("MISSING-1"));
+            assert_eq!(denied.causation_id, Some(command_id));
             node.client.disconnect().await.unwrap();
         }
 

@@ -132,6 +132,10 @@ impl ExecutionClientFactory for CTraderExecutionClientFactory {
     fn config_type(&self) -> &'static str {
         "CTraderExecutionClientConfig"
     }
+
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +210,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(factory.name(), CLIENT);
+        assert!(factory.requires_order_retention_on_command_timeout());
         assert_eq!(client.client_id(), ClientId::from(CLIENT));
         assert_eq!(client.venue(), Venue::new(VENUE));
         assert_eq!(client.oms_type(), OmsType::Hedging);

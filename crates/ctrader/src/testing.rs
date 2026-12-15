@@ -24,12 +24,14 @@ use super::{
         messages::{
             Payload, ProtoHeartbeatEvent, ProtoMessage, ProtoOaAccountAuthReq,
             ProtoOaAccountAuthRes, ProtoOaAccountsTokenInvalidatedEvent, ProtoOaApplicationAuthReq,
-            ProtoOaApplicationAuthRes, ProtoOaAssetClassListRes, ProtoOaAssetListRes,
-            ProtoOaErrorRes, ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetDynamicLeverageByIdRes,
+            ProtoOaApplicationAuthRes, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
+            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
+            ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetDynamicLeverageByIdRes,
             ProtoOaGetTickDataReq, ProtoOaGetTickDataRes, ProtoOaRefreshTokenReq,
             ProtoOaRefreshTokenRes, ProtoOaSubscribeSpotsReq, ProtoOaSubscribeSpotsRes,
-            ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListRes,
-            ProtoOaTickData, frame,
+            ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListReq,
+            ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListReq, ProtoOaSymbolsListRes,
+            ProtoOaTickData, ProtoOaTraderReq, ProtoOaTraderRes, frame,
         },
         parse,
         token::TokenPair,
@@ -251,6 +253,31 @@ pub(crate) fn accept_auth(request: &ProtoMessage) -> Option<Vec<Action>> {
         )]),
         _ => None,
     }
+}
+
+/// Answers captured asset, symbol, trader and dynamic-leverage bootstrap requests.
+pub(crate) fn bootstrap_answer(request: &ProtoMessage) -> Option<Action> {
+    let answer = match request.payload_type {
+        t if t == ProtoOaAssetListReq::TYPE => {
+            replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
+        }
+        t if t == ProtoOaAssetClassListReq::TYPE => {
+            replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
+        }
+        t if t == ProtoOaSymbolCategoryListReq::TYPE => {
+            replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
+        }
+        t if t == ProtoOaSymbolsListReq::TYPE => {
+            replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)
+        }
+        t if t == ProtoOaSymbolByIdReq::TYPE => {
+            replay::<ProtoOaSymbolByIdRes>(request, SYMBOL_BY_ID_RES)
+        }
+        t if t == ProtoOaTraderReq::TYPE => replay::<ProtoOaTraderRes>(request, TRADER_RES),
+        t if t == ProtoOaGetDynamicLeverageByIdReq::TYPE => dynamic_leverage_answer(request),
+        _ => return None,
+    };
+    Some(answer)
 }
 
 pub(crate) type Received = Arc<Mutex<Vec<(usize, ProtoMessage)>>>;

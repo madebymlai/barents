@@ -554,21 +554,17 @@ mod tests {
     use crate::{
         common::messages::{
             Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountDisconnectEvent,
-            ProtoOaApplicationAuthReq, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
-            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
-            ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetTickDataReq, ProtoOaRefreshTokenReq,
-            ProtoOaSpotEvent, ProtoOaSubscribeSpotsReq, ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes,
-            ProtoOaSymbolCategoryListReq, ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListReq,
-            ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes, ProtoOaUnsubscribeSpotsReq,
-            ProtoOaUnsubscribeSpotsRes,
+            ProtoOaApplicationAuthReq, ProtoOaErrorRes, ProtoOaGetDynamicLeverageByIdReq,
+            ProtoOaGetTickDataReq, ProtoOaRefreshTokenReq, ProtoOaSpotEvent,
+            ProtoOaSubscribeSpotsReq, ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes,
+            ProtoOaUnsubscribeSpotsReq, ProtoOaUnsubscribeSpotsRes,
         },
         session::ticks::Tick,
         testing::{
-            self, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_CLASS_LIST_RES, ASSET_LIST_RES,
-            Action, CLIENT, Received, SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST,
-            SYMBOL_BY_ID_RES, SYMBOL_CATEGORY_LIST_RES, SYMBOLS_LIST_RES, TRADER_RES,
-            UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, dynamic_leverage_answer, event, replay,
-            reply, spots_answer, tick_answer,
+            self, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, Action, CLIENT, Received,
+            SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES,
+            UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, bootstrap_answer, event, replay, reply,
+            spots_answer, tick_answer,
         },
     };
 
@@ -600,35 +596,12 @@ mod tests {
             if let Some(actions) = accept_auth(request) {
                 return actions;
             }
+
+            if let Some(action) = bootstrap_answer(request) {
+                return vec![action];
+            }
             let payload = request.payload.as_deref().unwrap_or_default();
             match request.payload_type {
-                t if t == ProtoOaAssetListReq::TYPE => {
-                    vec![replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)]
-                }
-                t if t == ProtoOaAssetClassListReq::TYPE => {
-                    vec![replay::<ProtoOaAssetClassListRes>(
-                        request,
-                        ASSET_CLASS_LIST_RES,
-                    )]
-                }
-                t if t == ProtoOaSymbolCategoryListReq::TYPE => {
-                    vec![replay::<ProtoOaSymbolCategoryListRes>(
-                        request,
-                        SYMBOL_CATEGORY_LIST_RES,
-                    )]
-                }
-                t if t == ProtoOaSymbolsListReq::TYPE => {
-                    vec![replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)]
-                }
-                t if t == ProtoOaSymbolByIdReq::TYPE => {
-                    vec![replay::<ProtoOaSymbolByIdRes>(request, SYMBOL_BY_ID_RES)]
-                }
-                t if t == ProtoOaTraderReq::TYPE => {
-                    vec![replay::<ProtoOaTraderRes>(request, TRADER_RES)]
-                }
-                t if t == ProtoOaGetDynamicLeverageByIdReq::TYPE => {
-                    vec![dynamic_leverage_answer(request)]
-                }
                 t if t == ProtoOaGetTickDataReq::TYPE => {
                     let asked = ProtoOaGetTickDataReq::decode(payload).unwrap();
                     vec![reply(request, &tick_answer(&asked, &bids, &asks, 10_000))]

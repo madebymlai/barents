@@ -8,7 +8,7 @@
 //! - The account's positions, orders and deals.
 //! - Trade requests.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -25,7 +25,7 @@ use super::{
     common::{
         account::CTraderAccount,
         messages::{
-            self, CTraderError, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
+            self, CTraderError, ProtoOaAsset, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
             ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaDeal, ProtoOaDealListByPositionIdReq,
             ProtoOaDealListByPositionIdRes, ProtoOaDealListReq, ProtoOaDealListRes,
             ProtoOaDynamicLeverage, ProtoOaGetDynamicLeverageByIdReq,
@@ -140,38 +140,69 @@ impl CTraderSession {
     /// - The account is not hedging.
     /// - Its deposit asset is one Nautilus does not know.
     pub async fn check_account(&self) -> anyhow::Result<()> {
-        self.account().await.map(|_| ())
+        self.fetch_account_and_assets().await.map(|_| ())
     }
 
-    pub(crate) async fn account(&self) -> anyhow::Result<CTraderAccount> {
-        let (venue, account) = (self.venue, self.account_id.get());
-        let (trader, assets) = tokio::try_join!(
-            async {
-                self.client
-                    .request::<_, ProtoOaTraderRes>(&ProtoOaTraderReq {
-                        ctid_trader_account_id: account,
-                        ..Default::default()
-                    })
-                    .await
-                    .with_context(|| format!("requesting the {venue} account"))
-            },
-            async {
-                self.client
-                    .request::<_, ProtoOaAssetListRes>(&ProtoOaAssetListReq {
-                        ctid_trader_account_id: account,
-                        ..Default::default()
-                    })
-                    .await
-                    .with_context(|| format!("requesting the {venue} assets"))
-            },
-        )?;
-        CTraderAccount::check(
+    async fn fetch_trader(&self) -> anyhow::Result<ProtoOaTraderRes> {
+        let venue = self.venue;
+        self.client
+            .request(&ProtoOaTraderReq {
+                ctid_trader_account_id: self.account_id.get(),
+                ..Default::default()
+            })
+            .await
+            .with_context(|| format!("requesting the {venue} account"))
+    }
+
+    async fn fetch_assets(&self) -> anyhow::Result<HashMap<i64, ProtoOaAsset>> {
+        let venue = self.venue;
+        let assets: ProtoOaAssetListRes = self
+            .client
+            .request(&ProtoOaAssetListReq {
+                ctid_trader_account_id: self.account_id.get(),
+                ..Default::default()
+            })
+            .await
+            .with_context(|| format!("requesting the {venue} assets"))?;
+        Ok(parse::assets_by_id(assets.asset))
+    }
+
+    async fn fetch_account_and_assets(
+        &self,
+    ) -> anyhow::Result<(CTraderAccount, Option<u32>, HashMap<i64, ProtoOaAsset>)> {
+        let (trader, assets) = tokio::try_join!(self.fetch_trader(), self.fetch_assets())?;
+        let account = CTraderAccount::check(
             &trader.trader,
-            venue,
+            self.venue,
             self.account_id,
             &self.names,
-            &parse::assets_by_id(assets.asset),
-        )
+            &assets,
+        )?;
+        Ok((account, trader.trader.leverage_in_cents, assets))
+    }
+
+    /// Validates the account and loads the symbols of `ids` without repeating the trader or asset
+    /// requests.
+    pub(crate) async fn account_and_symbols(
+        &self,
+        ids: &[InstrumentId],
+    ) -> anyhow::Result<(CTraderAccount, Vec<CTraderSymbol>)> {
+        for &id in ids {
+            parse::ensure_on(id, self.venue)?;
+        }
+        let (account, account_leverage, assets) = self.fetch_account_and_assets().await?;
+        let (asset_classes, symbol_categories, list) = self.fetch_symbol_catalog().await?;
+        let symbols = self
+            .resolve_symbols(
+                ids,
+                &assets,
+                account_leverage,
+                asset_classes,
+                symbol_categories,
+                list,
+            )
+            .await?;
+        Ok((account, symbols))
     }
 
     pub(crate) async fn reconcile(&self) -> anyhow::Result<ProtoOaReconcileRes> {
@@ -200,42 +231,29 @@ impl CTraderSession {
     /// - A request fails.
     /// - A single millisecond holds more deals than a page.
     pub(crate) async fn deals(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<ProtoOaDeal>> {
-        // cTrader refuses a window that does not end after its start (`INCORRECT_BOUNDARIES`,
-        // demo, 2026-10-26).
-        if from_ms >= to_ms {
-            return Ok(Vec::new());
-        }
-        let mut windows = vec![(from_ms, to_ms)];
-        let mut deals: HashMap<i64, ProtoOaDeal> = HashMap::new();
-
-        while let Some((from, to)) = windows.pop() {
-            let page: ProtoOaDealListRes = self
-                .client
-                .request(&ProtoOaDealListReq {
-                    ctid_trader_account_id: self.account_id.get(),
-                    from_timestamp: Some(from),
-                    to_timestamp: Some(to),
-                    ..Default::default()
-                })
-                .await
-                .with_context(|| {
-                    format!("requesting the {} deals over [{from}, {to}] ms", self.venue)
-                })?;
-
-            if page.has_more {
-                // The halves overlap by a millisecond, so no deal falls between them
-                anyhow::ensure!(
-                    to - from > 2,
-                    "{} holds more deals over [{from}, {to}] ms than one answer carries",
-                    self.venue
-                );
-                let middle = from + (to - from) / 2;
-                windows.push((from, middle + 1));
-                windows.push((middle, to));
-            }
-            deals.extend(page.deal.into_iter().map(|d| (d.deal_id, d)));
-        }
-        let mut deals: Vec<ProtoOaDeal> = deals.into_values().collect();
+        let mut deals = self
+            .halved_pages(
+                from_ms,
+                to_ms,
+                "deals",
+                |d: &ProtoOaDeal| d.deal_id,
+                |from, to| async move {
+                    let page: ProtoOaDealListRes = self
+                        .client
+                        .request(&ProtoOaDealListReq {
+                            ctid_trader_account_id: self.account_id.get(),
+                            from_timestamp: Some(from),
+                            to_timestamp: Some(to),
+                            ..Default::default()
+                        })
+                        .await
+                        .with_context(|| {
+                            format!("requesting the {} deals over [{from}, {to}] ms", self.venue)
+                        })?;
+                    Ok((page.deal, page.has_more))
+                },
+            )
+            .await?;
         deals.sort_by_key(|d| (d.execution_timestamp, d.deal_id));
         Ok(deals)
     }
@@ -332,44 +350,73 @@ impl CTraderSession {
         from_ms: i64,
         to_ms: i64,
     ) -> anyhow::Result<Vec<ProtoOaOrder>> {
+        let mut orders = self
+            .halved_pages(
+                from_ms,
+                to_ms,
+                "orders",
+                |o: &ProtoOaOrder| o.order_id,
+                |from, to| async move {
+                    let page: ProtoOaOrderListRes = self
+                        .client
+                        .request(&ProtoOaOrderListReq {
+                            ctid_trader_account_id: self.account_id.get(),
+                            from_timestamp: Some(from),
+                            to_timestamp: Some(to),
+                            ..Default::default()
+                        })
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "requesting the {} orders over [{from}, {to}] ms",
+                                self.venue
+                            )
+                        })?;
+                    Ok((page.order, page.has_more))
+                },
+            )
+            .await?;
+        orders.sort_by_key(|o| o.order_id);
+        Ok(orders)
+    }
+
+    async fn halved_pages<T, F, Fut>(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        what: &str,
+        key: fn(&T) -> i64,
+        mut fetch: F,
+    ) -> anyhow::Result<Vec<T>>
+    where
+        F: FnMut(i64, i64) -> Fut,
+        Fut: Future<Output = anyhow::Result<(Vec<T>, bool)>>,
+    {
+        // cTrader refuses a window that does not end after its start (`INCORRECT_BOUNDARIES`,
+        // demo, 2026-10-26).
         if from_ms >= to_ms {
             return Ok(Vec::new());
         }
         let mut windows = vec![(from_ms, to_ms)];
-        let mut orders: HashMap<i64, ProtoOaOrder> = HashMap::new();
+        let mut items: HashMap<i64, T> = HashMap::new();
 
         while let Some((from, to)) = windows.pop() {
-            let page: ProtoOaOrderListRes = self
-                .client
-                .request(&ProtoOaOrderListReq {
-                    ctid_trader_account_id: self.account_id.get(),
-                    from_timestamp: Some(from),
-                    to_timestamp: Some(to),
-                    ..Default::default()
-                })
-                .await
-                .with_context(|| {
-                    format!(
-                        "requesting the {} orders over [{from}, {to}] ms",
-                        self.venue
-                    )
-                })?;
+            let (page, has_more) = fetch(from, to).await?;
 
-            if page.has_more {
+            if has_more {
+                // The halves overlap by a millisecond, so no record falls between them
                 anyhow::ensure!(
                     to - from > 2,
-                    "{} holds more orders over [{from}, {to}] ms than one answer carries",
+                    "{} holds more {what} over [{from}, {to}] ms than one answer carries",
                     self.venue
                 );
                 let middle = from + (to - from) / 2;
                 windows.push((from, middle + 1));
                 windows.push((middle, to));
             }
-            orders.extend(page.order.into_iter().map(|o| (o.order_id, o)));
+            items.extend(page.into_iter().map(|item| (key(&item), item)));
         }
-        let mut orders: Vec<ProtoOaOrder> = orders.into_values().collect();
-        orders.sort_by_key(|o| o.order_id);
-        Ok(orders)
+        Ok(items.into_values().collect())
     }
 
     /// Returns the instruments of `ids`, from cTrader's current definitions.
@@ -391,21 +438,34 @@ impl CTraderSession {
     }
 
     pub(crate) async fn symbols(&self, ids: &[InstrumentId]) -> anyhow::Result<Vec<CTraderSymbol>> {
-        let venue = self.venue;
         for &id in ids {
-            parse::ensure_on(id, venue)?;
+            parse::ensure_on(id, self.venue)?;
         }
-        let account = self.account_id.get();
-        let (assets, asset_classes, symbol_categories, list) = tokio::try_join!(
-            async {
-                self.client
-                    .request::<_, ProtoOaAssetListRes>(&ProtoOaAssetListReq {
-                        ctid_trader_account_id: account,
-                        ..Default::default()
-                    })
-                    .await
-                    .with_context(|| format!("requesting the {venue} assets"))
-            },
+        let (trader, assets, (asset_classes, symbol_categories, list)) = tokio::try_join!(
+            self.fetch_trader(),
+            self.fetch_assets(),
+            self.fetch_symbol_catalog(),
+        )?;
+        self.resolve_symbols(
+            ids,
+            &assets,
+            trader.trader.leverage_in_cents,
+            asset_classes,
+            symbol_categories,
+            list,
+        )
+        .await
+    }
+
+    async fn fetch_symbol_catalog(
+        &self,
+    ) -> anyhow::Result<(
+        ProtoOaAssetClassListRes,
+        ProtoOaSymbolCategoryListRes,
+        ProtoOaSymbolsListRes,
+    )> {
+        let (venue, account) = (self.venue, self.account_id.get());
+        tokio::try_join!(
             async {
                 self.client
                     .request::<_, ProtoOaAssetClassListRes>(&ProtoOaAssetClassListReq {
@@ -433,7 +493,19 @@ impl CTraderSession {
                     .await
                     .with_context(|| format!("requesting the {venue} symbols"))
             },
-        )?;
+        )
+    }
+
+    async fn resolve_symbols(
+        &self,
+        ids: &[InstrumentId],
+        assets: &HashMap<i64, ProtoOaAsset>,
+        account_leverage: Option<u32>,
+        asset_classes: ProtoOaAssetClassListRes,
+        symbol_categories: ProtoOaSymbolCategoryListRes,
+        list: ProtoOaSymbolsListRes,
+    ) -> anyhow::Result<Vec<CTraderSymbol>> {
+        let (venue, account) = (self.venue, self.account_id.get());
         let listed: HashMap<&str, _> = list
             .symbol
             .iter()
@@ -464,17 +536,8 @@ impl CTraderSession {
             .await
             .with_context(|| format!("requesting the details of the {venue} symbols"))?;
         let details: HashMap<i64, _> = details.symbol.iter().map(|s| (s.symbol_id, s)).collect();
-        let account_leverage = self
-            .client
-            .request::<_, ProtoOaTraderRes>(&ProtoOaTraderReq {
-                ctid_trader_account_id: account,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("requesting the {venue} account"))?
-            .trader
-            .leverage_in_cents;
         let mut leverages: HashMap<i64, ProtoOaDynamicLeverage> = HashMap::new();
+
         for leverage_id in light
             .iter()
             .filter_map(|s| details.get(&s.symbol_id)?.leverage_id)
@@ -493,7 +556,6 @@ impl CTraderSession {
                 .with_context(|| format!("requesting the {venue} leverage {leverage_id}"))?;
             leverages.insert(leverage_id, answer.leverage);
         }
-        let assets = parse::assets_by_id(assets.asset);
         let categories =
             parse::Categories::new(asset_classes.asset_class, symbol_categories.symbol_category);
         let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -506,7 +568,7 @@ impl CTraderSession {
                     .with_context(|| format!("{venue} returned no details of {name}"))?;
                 let symbol_leverage = symbol.leverage_id.and_then(|id| leverages.get(&id));
                 let margin = parse::margin(name, venue, account_leverage, symbol_leverage)?;
-                let cfd = parse::cfd(light, symbol, venue, &assets, &categories, margin, ts_init)?;
+                let cfd = parse::cfd(light, symbol, venue, assets, &categories, margin, ts_init)?;
                 Ok(CTraderSymbol {
                     instrument: InstrumentAny::Cfd(cfd),
                     symbol_id: light.symbol_id,
@@ -728,10 +790,8 @@ mod tests {
         *,
     };
     use crate::testing::{
-        self, ACCOUNT_ID, ASSET_CLASS_LIST_RES, ASSET_LIST_RES, Action, Received,
-        SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES,
-        SYMBOL_CATEGORY_LIST_RES, SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, replay, reply,
-        spots_answer, tick_answer,
+        self, ACCOUNT_ID, Action, Received, SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST,
+        TRADER_RES, VENUE, accept_auth, bootstrap_answer, reply, spots_answer, tick_answer,
     };
 
     fn fixtures_peer(connection: usize, request: &ProtoMessage) -> Vec<Action> {
@@ -756,30 +816,15 @@ mod tests {
         if let Some(actions) = accept_auth(request) {
             return actions;
         }
+
+        if let Some(action) = bootstrap_answer(request) {
+            return vec![action];
+        }
         let response = match request.payload_type {
             t if t == ProtoOaGetTickDataReq::TYPE => {
                 let asked =
                     ProtoOaGetTickDataReq::decode(request.payload.as_deref().unwrap()).unwrap();
                 reply(request, &tick_answer(&asked, bids, asks, page_size))
-            }
-            t if t == ProtoOaAssetListReq::TYPE => {
-                replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
-            }
-            t if t == ProtoOaAssetClassListReq::TYPE => {
-                replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
-            }
-            t if t == ProtoOaSymbolCategoryListReq::TYPE => {
-                replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
-            }
-            t if t == ProtoOaSymbolsListReq::TYPE => {
-                replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)
-            }
-            t if t == ProtoOaSymbolByIdReq::TYPE => {
-                replay::<ProtoOaSymbolByIdRes>(request, SYMBOL_BY_ID_RES)
-            }
-            t if t == ProtoOaTraderReq::TYPE => replay::<ProtoOaTraderRes>(request, TRADER_RES),
-            t if t == ProtoOaGetDynamicLeverageByIdReq::TYPE => {
-                testing::dynamic_leverage_answer(request)
             }
             other => panic!("unexpected request {other}"),
         };
@@ -1198,5 +1243,114 @@ mod tests {
             (us500.margin_init, us500.margin_maint),
             (expected_margin, expected_margin)
         );
+    }
+
+    #[tokio::test]
+    async fn deals_and_orders_halve_truncated_windows_and_deduplicate_overlap() {
+        let deal = |id: i64, ts: i64| ProtoOaDeal {
+            deal_id: id,
+            execution_timestamp: ts,
+            create_timestamp: ts,
+            ..Default::default()
+        };
+        let order = |id: i64, ts: i64| ProtoOaOrder {
+            order_id: id,
+            utc_last_update_timestamp: Some(ts),
+            ..Default::default()
+        };
+        let all_deals = [deal(1, 100), deal(2, 105), deal(3, 110)];
+        let all_orders = [order(10, 100), order(20, 105), order(30, 110)];
+        let (session, _) = connected_to(move |_, request| {
+            if let Some(actions) = accept_auth(request) {
+                return actions;
+            }
+            let payload = request.payload.as_deref().unwrap_or_default();
+            match request.payload_type {
+                t if t == ProtoOaDealListReq::TYPE => {
+                    let asked = ProtoOaDealListReq::decode(payload).unwrap();
+                    let (from, to) = (asked.from_timestamp.unwrap(), asked.to_timestamp.unwrap());
+                    let matching: Vec<_> = all_deals
+                        .iter()
+                        .filter(|d| from <= d.create_timestamp && d.create_timestamp <= to)
+                        .cloned()
+                        .collect();
+                    let has_more = matching.len() > 2;
+                    vec![reply(
+                        request,
+                        &ProtoOaDealListRes {
+                            ctid_trader_account_id: ACCOUNT_ID,
+                            deal: matching.into_iter().take(2).collect(),
+                            has_more,
+                            ..Default::default()
+                        },
+                    )]
+                }
+                t if t == ProtoOaOrderListReq::TYPE => {
+                    let asked = ProtoOaOrderListReq::decode(payload).unwrap();
+                    let (from, to) = (asked.from_timestamp.unwrap(), asked.to_timestamp.unwrap());
+                    let matching: Vec<_> = all_orders
+                        .iter()
+                        .filter(|o| {
+                            o.utc_last_update_timestamp
+                                .is_some_and(|t| from <= t && t <= to)
+                        })
+                        .cloned()
+                        .collect();
+                    let has_more = matching.len() > 2;
+                    vec![reply(
+                        request,
+                        &ProtoOaOrderListRes {
+                            ctid_trader_account_id: ACCOUNT_ID,
+                            order: matching.into_iter().take(2).collect(),
+                            has_more,
+                            ..Default::default()
+                        },
+                    )]
+                }
+                other => panic!("unexpected request {other}"),
+            }
+        })
+        .await;
+
+        let deals = session.deals(100, 110).await.unwrap();
+        let orders = session.orders(100, 110).await.unwrap();
+        session.disconnect().await;
+
+        assert_eq!(
+            deals.iter().map(|d| d.deal_id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            orders.iter().map(|o| o.order_id).collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+    }
+
+    #[tokio::test]
+    async fn halved_pagination_fails_when_a_minimal_window_still_has_more() {
+        let (session, _) = connected_to(|_, request| {
+            if let Some(actions) = accept_auth(request) {
+                return actions;
+            }
+
+            match request.payload_type {
+                t if t == ProtoOaOrderListReq::TYPE => vec![reply(
+                    request,
+                    &ProtoOaOrderListRes {
+                        ctid_trader_account_id: ACCOUNT_ID,
+                        order: vec![],
+                        has_more: true,
+                        ..Default::default()
+                    },
+                )],
+                other => panic!("unexpected request {other}"),
+            }
+        })
+        .await;
+
+        let err = session.orders(100, 102).await.unwrap_err().to_string();
+        session.disconnect().await;
+
+        assert!(err.contains("more orders"), "{err}");
     }
 }

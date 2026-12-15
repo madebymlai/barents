@@ -42,10 +42,13 @@
 //! Its replay or reconciliation applies it once (Nautilus' `adapters.md`, "WebSocket trade
 //! processing").
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Context;
-use nautilus_common::{cache::fifo::FifoCache, messages::ExecutionReport};
+use nautilus_common::{
+    cache::fifo::FifoCache,
+    messages::{ExecutionReport, execution::ModifyOrder},
+};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::{context::OrderIdentity, failure::CommandFailure};
 use nautilus_model::{
@@ -55,7 +58,9 @@ use nautilus_model::{
         OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
         OrderUpdated,
     },
-    identifiers::{AccountId, ClientOrderId, TradeId, TraderId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
@@ -65,12 +70,13 @@ use ustr::Ustr;
 
 use super::{
     failure,
-    orders::{Leg, Protection, Tag, parse_protection_id, protection_id},
+    orders::{self, Leg, Protection, Tag, parse_protection_id, protection_id},
     reports::{self, Reports},
 };
 use crate::{
     common::messages::{
-        ProtoOaDeal, ProtoOaExecutionEvent, ProtoOaExecutionType, ProtoOaOrder, ProtoOaOrderStatus,
+        ProtoOaAmendOrderReq, ProtoOaAmendPositionSltpReq, ProtoOaCancelOrderReq, ProtoOaDeal,
+        ProtoOaExecutionEvent, ProtoOaExecutionType, ProtoOaOrder, ProtoOaOrderStatus,
         ProtoOaOrderType,
     },
     websocket::{TradeEvent, TradeMessage},
@@ -86,6 +92,84 @@ const DEALS_REMEMBERED: usize = 10_000;
 pub(super) enum Output {
     Event(OrderEventAny),
     Report(ExecutionReport),
+}
+
+/// An open position protection leg read from the engine cache before locking `Dispatch`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedLeg {
+    pub(super) id: ClientOrderId,
+    pub(super) price: Option<Price>,
+}
+
+/// Open protections of a position read from the engine cache before locking `Dispatch`.
+///
+/// Serves as the fallback for reconciled or external protections that `Dispatch` did not create.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CachedProtections {
+    pub(super) stop_loss: Option<CachedLeg>,
+    pub(super) take_profit: Option<CachedLeg>,
+}
+
+impl CachedProtections {
+    fn ensure(&mut self, leg: Leg, id: ClientOrderId, price: Option<Price>) {
+        let slot = match leg {
+            Leg::StopLoss => &mut self.stop_loss,
+            Leg::TakeProfit => &mut self.take_profit,
+        };
+        slot.get_or_insert(CachedLeg { id, price });
+    }
+
+    fn merge(&mut self, other: Self) {
+        if self.stop_loss.is_none() {
+            self.stop_loss = other.stop_loss;
+        }
+
+        if self.take_profit.is_none() {
+            self.take_profit = other.take_profit;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum PreparedRequest {
+    AmendOrder(ProtoOaAmendOrderReq),
+    AmendPositionSltp(ProtoOaAmendPositionSltpReq),
+    CancelOrder(ProtoOaCancelOrderReq),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PreparedTrade {
+    pub(super) request: PreparedRequest,
+    pub(super) tag: Tag,
+    pub(super) commands: Vec<(ClientOrderId, UUID4)>,
+}
+
+#[derive(Debug)]
+pub(super) struct CancelInput {
+    pub(super) strategy_id: StrategyId,
+    pub(super) instrument_id: InstrumentId,
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) venue_order_id: Option<VenueOrderId>,
+    pub(super) command_id: UUID4,
+    pub(super) order: Option<OrderAny>,
+    pub(super) entry: Option<OrderAny>,
+    pub(super) cached_protections: CachedProtections,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeniedCancel {
+    pub(super) strategy_id: StrategyId,
+    pub(super) instrument_id: InstrumentId,
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) venue_order_id: Option<VenueOrderId>,
+    pub(super) command_id: UUID4,
+    pub(super) reason: String,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PreparedCancels {
+    pub(super) trades: Vec<PreparedTrade>,
+    pub(super) denied: Vec<DeniedCancel>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,10 +266,47 @@ impl Dispatch {
         );
     }
 
+    pub(super) fn track_bracket(
+        &mut self,
+        entry: &OrderAny,
+        stop_loss: Option<&OrderAny>,
+        take_profit: Option<&OrderAny>,
+    ) {
+        let entry_id = entry.client_order_id();
+        self.track(
+            entry,
+            Role::Entry {
+                stop_loss: stop_loss.map(Order::client_order_id),
+                take_profit: take_profit.map(Order::client_order_id),
+                position: None,
+            },
+        );
+
+        if let Some(leg) = stop_loss {
+            self.track(
+                leg,
+                Role::Leg {
+                    entry: entry_id,
+                    leg: Leg::StopLoss,
+                },
+            );
+        }
+
+        if let Some(leg) = take_profit {
+            self.track(
+                leg,
+                Role::Leg {
+                    entry: entry_id,
+                    leg: Leg::TakeProfit,
+                },
+            );
+        }
+    }
+
     /// Tracks `order` unless it is tracked, so that a refusal of a request about it reaches it.
     ///
     /// The order was sent before a restart or placed elsewhere.
-    pub(super) fn adopt(&mut self, order: &OrderAny) {
+    fn adopt(&mut self, order: &OrderAny) {
         let id = order.client_order_id();
         if !self.orders.contains_key(&id) {
             self.track(order, Role::Order);
@@ -238,48 +359,293 @@ impl Dispatch {
         Some(ids)
     }
 
-    pub(super) fn tracked(&self, id: ClientOrderId) -> Option<&Tracked> {
-        self.orders.get(&id)
-    }
-
-    pub(super) fn want(&mut self, id: ClientOrderId, want: Want) {
+    fn want(&mut self, id: ClientOrderId, want: Want) {
         if let Some(tracked) = self.orders.get_mut(&id) {
             tracked.want = Some(want);
         }
     }
 
-    pub(super) fn wanted(&self, id: ClientOrderId) -> Option<Want> {
+    #[cfg(test)]
+    fn wanted(&self, id: ClientOrderId) -> Option<Want> {
         self.orders.get(&id).and_then(|t| t.want)
+    }
+
+    fn venue_id(&self, id: ClientOrderId, fallback: Option<VenueOrderId>) -> Option<VenueOrderId> {
+        self.orders
+            .get(&id)
+            .and_then(|t| t.venue_order_id)
+            .or(fallback)
+    }
+
+    fn pending_venue_id(
+        &self,
+        order: &OrderAny,
+        fallback: Option<VenueOrderId>,
+    ) -> Result<i64, String> {
+        let id = order.client_order_id();
+        self.venue_id(id, fallback.or(order.venue_order_id()))
+            .and_then(|v| v.as_str().parse().ok())
+            .ok_or_else(|| {
+                format!(
+                    "{id} is not yet accepted by {}",
+                    order.instrument_id().venue
+                )
+            })
+    }
+
+    fn protection_legs(
+        &self,
+        entry: ClientOrderId,
+    ) -> (Option<ClientOrderId>, Option<ClientOrderId>) {
+        match self.orders.get(&entry).map(|t| t.role) {
+            Some(Role::Entry {
+                stop_loss,
+                take_profit,
+                ..
+            }) => (stop_loss, take_profit),
+            _ => (None, None),
+        }
+    }
+
+    fn tracked_leg_price(&self, id: ClientOrderId, leg: Leg) -> Option<Price> {
+        let tracked = self.orders.get(&id).filter(|t| !t.closed)?;
+        let base = match leg {
+            Leg::StopLoss => tracked.trigger_price,
+            Leg::TakeProfit => tracked.price,
+        };
+        effective_price(tracked.want, base)
     }
 
     /// Returns the protections of the bracket `entry` as last asked.
     ///
     /// Each open leg gives its wanted change, else its price.
-    pub(super) fn protection(&self, entry: ClientOrderId) -> Protection {
-        let Some(Tracked {
-            role:
-                Role::Entry {
-                    stop_loss,
-                    take_profit,
-                    ..
-                },
-            ..
-        }) = self.orders.get(&entry)
-        else {
-            return Protection::default();
-        };
-        let price = |leg: Option<ClientOrderId>, of: fn(&Tracked) -> Option<Price>| {
-            let tracked = self.orders.get(&leg?).filter(|t| !t.closed)?;
-            match tracked.want {
-                Some(Want::Move(price)) => Some(price),
-                Some(Want::Remove) => None,
-                None => of(tracked),
+    fn protection(&self, entry: ClientOrderId) -> Protection {
+        let (stop_loss, take_profit) = self.protection_legs(entry);
+        Protection {
+            stop_loss: stop_loss.and_then(|id| self.tracked_leg_price(id, Leg::StopLoss)),
+            take_profit: take_profit.and_then(|id| self.tracked_leg_price(id, Leg::TakeProfit)),
+        }
+    }
+
+    /// Returns the protections of `position` as last asked.
+    ///
+    /// Prefers tracked bracket legs from this session so in-flight updates in `Dispatch` do not
+    /// lag behind the engine cache, falling back to `cached` overlaid with `want` for reconciled
+    /// or external protections.
+    fn position_protection(&self, position: i64, cached: CachedProtections) -> Protection {
+        let entry_legs = self
+            .entry_of_position(position)
+            .map(|entry| self.protection_legs(entry));
+        let resolve = |leg: Leg, cached_leg: Option<CachedLeg>| {
+            if let Some(tracked_id) = entry_legs.and_then(|(sl, tp)| match leg {
+                Leg::StopLoss => sl,
+                Leg::TakeProfit => tp,
+            }) {
+                return self.tracked_leg_price(tracked_id, leg);
+            }
+            let cached = cached_leg?;
+            match self.orders.get(&cached.id) {
+                Some(t) if t.closed => None,
+                Some(t) => effective_price(t.want, cached.price),
+                None => cached.price,
             }
         };
         Protection {
-            stop_loss: price(*stop_loss, |t| t.trigger_price),
-            take_profit: price(*take_profit, |t| t.price),
+            stop_loss: resolve(Leg::StopLoss, cached.stop_loss),
+            take_profit: resolve(Leg::TakeProfit, cached.take_profit),
         }
+    }
+
+    /// Prepares a modify command atomically under `Dispatch`'s lock.
+    ///
+    /// Validates everything before mutating `Dispatch` so a local denial leaves no stale `want` or
+    /// spurious adoption behind.
+    pub(super) fn prepare_modify(
+        &mut self,
+        order: &OrderAny,
+        cmd: &ModifyOrder,
+        entry_order: Option<&OrderAny>,
+        cached_protections: CachedProtections,
+    ) -> Result<PreparedTrade, String> {
+        let id = cmd.client_order_id;
+        let commands = vec![(id, cmd.command_id)];
+        let venue = self.venue_id(id, cmd.venue_order_id.or(order.venue_order_id()));
+
+        if let Some((position, leg)) = venue.and_then(parse_protection_id) {
+            if cmd.quantity.is_some_and(|q| q != order.quantity()) {
+                return Err(
+                    "a protection covers its whole position: its quantity is the position's"
+                        .to_owned(),
+                );
+            }
+            let price = match leg {
+                Leg::StopLoss => cmd.trigger_price,
+                Leg::TakeProfit => cmd.price,
+            };
+            let price = price.or(leg.price(order)).ok_or("no price to move to")?;
+            self.adopt(order);
+            self.want(id, Want::Move(price));
+            let mut cached = cached_protections;
+            cached.ensure(leg, id, leg.price(order));
+            let protection = self.position_protection(position, cached);
+            let request = orders::amend_position_sltp(position, protection);
+            return Ok(PreparedTrade {
+                request: PreparedRequest::AmendPositionSltp(request),
+                tag: Tag::Protect(id),
+                commands,
+            });
+        }
+
+        if let Some(Role::Leg { entry, leg }) = self.orders.get(&id).map(|t| t.role) {
+            let entry_order =
+                entry_order.ok_or_else(|| format!("the entry {entry} is not in the cache"))?;
+            let entry_venue = self.pending_venue_id(entry_order, None)?;
+            let price = match leg {
+                Leg::StopLoss => cmd.trigger_price,
+                Leg::TakeProfit => cmd.price,
+            };
+            let price = price.or(leg.price(order)).ok_or("no price to move to")?;
+            let mut protection = self.protection(entry);
+            match leg {
+                Leg::StopLoss => protection.stop_loss = Some(price),
+                Leg::TakeProfit => protection.take_profit = Some(price),
+            }
+            let request = orders::amend_order(
+                entry_order,
+                entry_venue,
+                entry_order.quantity(),
+                None,
+                None,
+                protection,
+            )
+            .map_err(|e| e.to_string())?;
+            self.want(id, Want::Move(price));
+            return Ok(PreparedTrade {
+                request: PreparedRequest::AmendOrder(request),
+                tag: Tag::Protect(id),
+                commands,
+            });
+        }
+        let venue = self.pending_venue_id(order, cmd.venue_order_id)?;
+        let protection = self.protection(id);
+        let request = orders::amend_order(
+            order,
+            venue,
+            cmd.quantity.unwrap_or(order.quantity()),
+            cmd.price,
+            cmd.trigger_price,
+            protection,
+        )
+        .map_err(|e| e.to_string())?;
+        self.adopt(order);
+        Ok(PreparedTrade {
+            request: PreparedRequest::AmendOrder(request),
+            tag: Tag::Amend(id),
+            commands,
+        })
+    }
+
+    /// Prepares one or more cancel commands atomically under `Dispatch`'s lock.
+    ///
+    /// Protections of the same position coalesce into one `ProtoOAAmendPositionSLTPReq` built in
+    /// the same lock acquisition. Locally invalid cancels return in `denied` without mutating
+    /// `Dispatch`.
+    pub(super) fn prepare_cancels(&mut self, cancels: &[CancelInput]) -> PreparedCancels {
+        let mut prepared = PreparedCancels::default();
+        let mut protections: BTreeMap<i64, (CachedProtections, Vec<(ClientOrderId, UUID4)>)> =
+            BTreeMap::new();
+
+        for input in cancels {
+            let id = input.client_order_id;
+            let Some(order) = input.order.as_ref() else {
+                prepared.denied.push(DeniedCancel {
+                    strategy_id: input.strategy_id,
+                    instrument_id: input.instrument_id,
+                    client_order_id: id,
+                    venue_order_id: input.venue_order_id,
+                    command_id: input.command_id,
+                    reason: format!("{id} is not in the cache"),
+                });
+                continue;
+            };
+            let venue = self.venue_id(id, input.venue_order_id.or(order.venue_order_id()));
+
+            if let Some((position, leg)) = venue.and_then(parse_protection_id) {
+                self.adopt(order);
+                self.want(id, Want::Remove);
+                let (cached, legs) = protections.entry(position).or_default();
+                cached.merge(input.cached_protections);
+                cached.ensure(leg, id, leg.price(order));
+                legs.push((id, input.command_id));
+                continue;
+            }
+            let outcome =
+                if let Some(Role::Leg { entry, leg }) = self.orders.get(&id).map(|t| t.role) {
+                    (|| {
+                        let entry_order = input
+                            .entry
+                            .as_ref()
+                            .ok_or_else(|| format!("the entry {entry} is not in the cache"))?;
+                        let entry_venue = self.pending_venue_id(entry_order, None)?;
+                        let mut protection = self.protection(entry);
+                        match leg {
+                            Leg::StopLoss => protection.stop_loss = None,
+                            Leg::TakeProfit => protection.take_profit = None,
+                        }
+                        let request = orders::amend_order(
+                            entry_order,
+                            entry_venue,
+                            entry_order.quantity(),
+                            None,
+                            None,
+                            protection,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        self.want(id, Want::Remove);
+                        Ok(PreparedTrade {
+                            request: PreparedRequest::AmendOrder(request),
+                            tag: Tag::Unprotect(id),
+                            commands: vec![(id, input.command_id)],
+                        })
+                    })()
+                } else {
+                    self.pending_venue_id(order, input.venue_order_id)
+                        .map(|order_id| {
+                            self.adopt(order);
+                            PreparedTrade {
+                                request: PreparedRequest::CancelOrder(ProtoOaCancelOrderReq {
+                                    order_id,
+                                    ..Default::default()
+                                }),
+                                tag: Tag::Cancel(id),
+                                commands: vec![(id, input.command_id)],
+                            }
+                        })
+                };
+
+            match outcome {
+                Ok(trade) => prepared.trades.push(trade),
+                Err(reason) => prepared.denied.push(DeniedCancel {
+                    strategy_id: input.strategy_id,
+                    instrument_id: input.instrument_id,
+                    client_order_id: id,
+                    venue_order_id: venue,
+                    command_id: input.command_id,
+                    reason,
+                }),
+            }
+        }
+
+        for (position, (cached, legs)) in protections {
+            let protection = self.position_protection(position, cached);
+            let request = orders::amend_position_sltp(position, protection);
+            prepared.trades.push(PreparedTrade {
+                request: PreparedRequest::AmendPositionSltp(request),
+                tag: Tag::Unprotect(legs[0].0),
+                commands: legs,
+            });
+        }
+        prepared
     }
 
     /// Forgets the protection changes for `position` that the broker now holds.
@@ -341,7 +707,7 @@ impl Dispatch {
     ///   wanted change is forgotten.
     /// - `Ambiguous`: Nothing is emitted. The trade events, a query or reconciliation resolve it.
     ///   A wanted change stays, because the broker may have made it.
-    pub(super) fn fail(
+    fn fail(
         &mut self,
         tag: Tag,
         commands: &[(ClientOrderId, UUID4)],
@@ -1015,6 +1381,16 @@ impl Dispatch {
         let Some(entry) = entry else {
             return self.external_protection(event, order, ts_init);
         };
+
+        if let Some(Tracked {
+            role: Role::Entry {
+                position: bound, ..
+            },
+            ..
+        }) = self.orders.get_mut(&entry)
+        {
+            bound.get_or_insert(position);
+        }
         let instrument = self.instrument(order.trade_data.symbol_id)?.clone();
         let ts = reports::millis(order.utc_last_update_timestamp).unwrap_or(ts_init);
         let prices = (order.stop_price, order.limit_price);
@@ -1172,6 +1548,14 @@ impl Dispatch {
     }
 }
 
+fn effective_price(want: Option<Want>, base: Option<Price>) -> Option<Price> {
+    match want {
+        Some(Want::Move(price)) => Some(price),
+        Some(Want::Remove) => None,
+        None => base,
+    }
+}
+
 fn legs_closed(legs: Vec<(OrderStatusReport, Option<FillReport>)>) -> Vec<Output> {
     legs.into_iter()
         .map(|(status, fill)| {
@@ -1207,7 +1591,7 @@ fn interned(text: &str) -> Ustr {
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{OrderSide, OrderType},
+        enums::{OrderSide, OrderType, TriggerType},
         identifiers::InstrumentId,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Money, Quantity},
@@ -1787,5 +2171,198 @@ mod tests {
 
         let out = dispatch.handle(answering(tag, execution(EXECUTION_STOP_LOSS_FILLED)), ts());
         assert!(out.is_empty(), "{:?}", kinds(&out));
+    }
+
+    fn modify_cmd(
+        client_order_id: &str,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) -> ModifyOrder {
+        ModifyOrder::new(
+            TraderId::from("BARENTS-001"),
+            None,
+            StrategyId::from("S-001"),
+            InstrumentId::from("XAUUSD.ACMEFX"),
+            id(client_order_id),
+            None,
+            None,
+            price,
+            trigger_price,
+            UUID4::new(),
+            ts(),
+            None,
+            None,
+        )
+    }
+
+    #[rstest]
+    fn a_failed_pending_leg_modify_leaves_want_unchanged() {
+        let mut dispatch = dispatch();
+        let mut entry = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(InstrumentId::from("XAUUSD.ACMEFX"))
+            .client_order_id(id("ENTRY-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .trigger_price(Price::from("4010.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .build();
+        let accepted = TestOrderEventStubs::accepted(
+            &entry,
+            AccountId::from("ACMEFX-DEMO"),
+            VenueOrderId::from("1031776354"),
+        );
+        entry.apply(accepted).unwrap();
+        let stop_loss = order("ENTRY-1-SL", OrderType::StopMarket);
+        let take_profit = order("ENTRY-1-TP", OrderType::Limit);
+        dispatch.track_bracket(&entry, Some(&stop_loss), Some(&take_profit));
+
+        let cmd = modify_cmd("ENTRY-1-SL", None, Some(Price::from("3980.00")));
+        let err = dispatch
+            .prepare_modify(&stop_loss, &cmd, Some(&entry), CachedProtections::default())
+            .unwrap_err();
+
+        assert!(
+            err.contains("LastPrice") || err.contains("LAST_PRICE"),
+            "{err}"
+        );
+        assert_eq!(dispatch.wanted(id("ENTRY-1-SL")), None);
+        assert_eq!(
+            dispatch.protection(id("ENTRY-1")),
+            Protection {
+                stop_loss: Some(Price::from("3990.00")),
+                take_profit: Some(Price::from("4050.00")),
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_denied_modify_or_cancel_of_an_untracked_order_does_not_adopt_it() {
+        let mut dispatch = dispatch();
+        let external = order("PROBE-2", OrderType::Limit);
+
+        let cmd = modify_cmd("PROBE-2", Some(Price::from("4040.00")), None);
+        assert!(
+            dispatch
+                .prepare_modify(&external, &cmd, None, CachedProtections::default())
+                .is_err()
+        );
+        let prepared = dispatch.prepare_cancels(&[CancelInput {
+            strategy_id: external.strategy_id(),
+            instrument_id: external.instrument_id(),
+            client_order_id: external.client_order_id(),
+            venue_order_id: None,
+            command_id: UUID4::new(),
+            order: Some(external),
+            entry: None,
+            cached_protections: CachedProtections::default(),
+        }]);
+        assert!(prepared.trades.is_empty());
+        assert_eq!(prepared.denied.len(), 1);
+
+        // An inbound event for PROBE-2 still routes as external because it was never adopted.
+        let out = dispatch.handle(
+            TradeEvent {
+                client_msg_id: None,
+                message: execution(EXECUTION_LIMIT_ACCEPTED),
+            },
+            ts(),
+        );
+        assert!(matches!(out.as_slice(), [Output::Report(_)]));
+    }
+
+    #[rstest]
+    fn cancelling_both_protections_of_a_position_coalesces_into_one_amendment() {
+        let mut dispatch = dispatch();
+        let entry = order("PROBE-1", OrderType::Market);
+        let stop_loss = order("PROBE-1-SL", OrderType::StopMarket);
+        let take_profit = order("PROBE-1-TP", OrderType::Limit);
+        dispatch.track_bracket(&entry, Some(&stop_loss), Some(&take_profit));
+        let tag = Tag::New(id("PROBE-1"));
+        dispatch.handle(answering(tag, execution(EXECUTION_MARKET_FILLED)), ts());
+        dispatch.handle(
+            TradeEvent {
+                client_msg_id: Some("PROBE-1".to_owned()),
+                message: execution(crate::testing::EXECUTION_PROTECTION_ACCEPTED),
+            },
+            ts(),
+        );
+        let cmd_sl = UUID4::new();
+        let cmd_tp = UUID4::new();
+
+        let prepared = dispatch.prepare_cancels(&[
+            CancelInput {
+                strategy_id: stop_loss.strategy_id(),
+                instrument_id: stop_loss.instrument_id(),
+                client_order_id: stop_loss.client_order_id(),
+                venue_order_id: None,
+                command_id: cmd_sl,
+                order: Some(stop_loss),
+                entry: Some(entry.clone()),
+                cached_protections: CachedProtections::default(),
+            },
+            CancelInput {
+                strategy_id: take_profit.strategy_id(),
+                instrument_id: take_profit.instrument_id(),
+                client_order_id: take_profit.client_order_id(),
+                venue_order_id: None,
+                command_id: cmd_tp,
+                order: Some(take_profit),
+                entry: Some(entry),
+                cached_protections: CachedProtections::default(),
+            },
+        ]);
+
+        assert!(prepared.denied.is_empty());
+        let [trade] = prepared.trades.as_slice() else {
+            panic!("expected one coalesced amendment: {:?}", prepared.trades);
+        };
+        assert_eq!(
+            trade.request,
+            PreparedRequest::AmendPositionSltp(ProtoOaAmendPositionSltpReq {
+                position_id: 690_004_734,
+                stop_loss: None,
+                take_profit: None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(trade.tag, Tag::Unprotect(id("PROBE-1-SL")));
+        assert_eq!(
+            trade.commands,
+            vec![(id("PROBE-1-SL"), cmd_sl), (id("PROBE-1-TP"), cmd_tp)]
+        );
+    }
+
+    #[rstest]
+    fn a_session_bracket_leg_uses_dispatch_binding_and_sibling_ahead_of_stale_cache() {
+        let mut dispatch = dispatch();
+        let entry = order("PROBE-1", OrderType::Market);
+        let stop_loss = order("PROBE-1-SL", OrderType::StopMarket);
+        let take_profit = order("PROBE-1-TP", OrderType::Limit);
+        dispatch.track_bracket(&entry, Some(&stop_loss), Some(&take_profit));
+        dispatch.handle(
+            TradeEvent {
+                client_msg_id: Some("PROBE-1".to_owned()),
+                message: execution(crate::testing::EXECUTION_PROTECTION_ACCEPTED),
+            },
+            ts(),
+        );
+
+        // Cache has not yet applied OrderAccepted: order.venue_order_id(), cmd.venue_order_id,
+        // and CachedProtections are all empty.
+        let cmd = modify_cmd("PROBE-1-SL", None, Some(Price::from("3982.78")));
+        let trade = dispatch
+            .prepare_modify(&stop_loss, &cmd, Some(&entry), CachedProtections::default())
+            .unwrap();
+
+        assert_eq!(
+            trade.request,
+            PreparedRequest::AmendPositionSltp(ProtoOaAmendPositionSltpReq {
+                position_id: 690_004_734,
+                stop_loss: Some(3982.78),
+                take_profit: Some(4052.78),
+                ..Default::default()
+            })
+        );
+        assert_eq!(trade.tag, Tag::Protect(id("PROBE-1-SL")));
     }
 }
