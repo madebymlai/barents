@@ -55,8 +55,7 @@
 //! hold.
 //!
 //! The handle owns the strategy's subscriptions (`strategy::subscriptions::Subscriptions`):
-//! - The bars of its requirements and of the target's ATR (`TargetSetter::atr_bar_type`,
-//!   `Targets::atr_bar_type`).
+//! - The bars of its requirements and of the target's ATR (`TargetSetter::atr_bar_type`).
 //! - Every tick series of its data requirements. The harness reads them for the decisions'
 //!   freshness.
 //! - The custom series (`DataRequirements::custom`). They reach `on_data`.
@@ -95,8 +94,7 @@
 //! a series no feature reads, such as the traded instrument's or a conversion pair's, so that the
 //! cache holds its latest price at the start. Its ticks reach no feature, because each feature
 //! reads those of its own series alone (`FeatureSet::warmed`). The target's ATR is warmed from the
-//! same request (`TargetSetter::warmed`, `Targets::warmed`), and a live node sizes its cache from
-//! it.
+//! same request (`TargetSetter::warmed`), and a live node sizes its cache from it.
 //!
 //! Features over the bracket's width (`features::OverBracket`) read the width the setter is built
 //! on (`FeatureSet::bracket_width`, `TargetSetter::sharing`). `decide` reads the features and sets
@@ -117,7 +115,7 @@ use nautilus_common::{
 };
 use nautilus_model::{
     data::{BarType, CustomData, NautilusDataType},
-    enums::{OrderSide, PriceType},
+    enums::OrderSide,
     events::{OrderCanceled, OrderDenied, OrderRejected, PositionClosed},
     identifiers::{InstrumentId, StrategyId},
 };
@@ -132,11 +130,11 @@ use super::{
 };
 use crate::{
     option_series::{Rotation, Rotator},
-    rolls::{self, Roller},
+    rolls::Roller,
     strategy::{
         Part, StandardConfig,
         orders::{self, Trade},
-        requirements::{CustomSeries, TickSeries},
+        requirements::{CatalogSeries, CustomSeries, TickSeries},
         risk::R,
         subscriptions::Subscriptions,
         warmup::{self, Warmup},
@@ -261,6 +259,7 @@ pub struct ModelHandle {
     /// The delay after each grid time at which the cadence decides (`warmup::bar_build_delay`).
     delay: SignedDuration,
     traded: InstrumentId,
+    target: Rc<TargetSetter>,
     serving: Serving,
     warmup: Rc<Warmup>,
     subscriptions: Subscriptions,
@@ -276,18 +275,11 @@ pub struct ModelHandle {
 
 #[derive(Debug)]
 enum Serving {
-    Deciding(Box<Deciding>),
+    Deciding(Box<RefCell<DecidingModels>>),
     Dataset {
         targets: Rc<Targets>,
         rows: SettledRows,
     },
-}
-
-#[derive(Debug)]
-struct Deciding {
-    models: RefCell<DecidingModels>,
-    target: TargetSetter,
-    instrument_id: InstrumentId,
 }
 
 impl ModelHandle {
@@ -300,90 +292,66 @@ impl ModelHandle {
     /// Returns an error if the mode decides and a store cannot be keyed or read.
     pub fn new(blueprint: &ModelBlueprint, mode: &Mode) -> anyhow::Result<Rc<Self>> {
         let (features, requirements) = (blueprint.features(), blueprint.requirements());
-        let (rule, target) = (blueprint.config().decision, &blueprint.config().target);
-        let traded = target.instrument_id;
+        let (rule, target_config) = (blueprint.config().decision, &blueprint.config().target);
+        let traded = target_config.instrument_id;
         let mut ticks = features.ticks();
         for tick in &requirements.ticks {
             if !ticks.contains(tick) {
                 ticks.push(tick.clone());
             }
         }
-        let warmup = match mode {
-            Mode::Live { .. } => Warmup::live(requirements),
-            Mode::Backtest { deciding_from, .. } | Mode::Dataset { deciding_from, .. } => {
-                Warmup::backtest(requirements, *deciding_from)
-            }
-        };
-        let warmup = features.warmed(warmup);
-        let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
-        let limits = match mode {
-            Mode::Live { limits, .. } => limits.clone(),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => StreamLimits::default(),
-        };
-        let roller = match mode {
-            Mode::Live { .. } => Roller::live(instrument_ids),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
-        }
-        .custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
-        let options = requirements.options.clone();
-        let rotator = match mode {
-            Mode::Live { .. } => Rotator::live(options),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),
-        };
-        let delay = warmup::bar_build_delay(&requirements.bar_types);
-        let serving = match mode {
-            Mode::Backtest { models, .. } | Mode::Live { models, .. } => {
-                let models = blueprint.model_store(models)?;
-                Serving::Deciding(Box::new(Deciding {
-                    models: RefCell::new(DecidingModels::new(&models)?),
-                    target: TargetSetter::sharing(
-                        target,
-                        rule,
-                        requirements,
-                        &blueprint.config().dataset,
-                        features.bracket_width(),
-                    )?,
-                    instrument_id: target.instrument_id,
-                }))
-            }
-            Mode::Dataset { rows, .. } => Serving::Dataset {
-                targets: Targets::sharing(
-                    target.clone(),
-                    rule,
-                    requirements,
-                    &blueprint.config().dataset,
-                    features.bracket_width(),
-                )?,
-                rows: rows.clone(),
-            },
-        };
-
-        // Live, the ATR warms on the warmup's history, else on the replay
-        let warmup = match &serving {
-            Serving::Deciding(deciding) => deciding.target.warmed(warmup),
-            Serving::Dataset { targets, .. } => targets.warmed(warmup),
-        };
+        let target = Rc::new(TargetSetter::sharing(
+            target_config,
+            rule,
+            requirements,
+            &blueprint.config().dataset,
+            features.bracket_width(),
+        )?);
 
         // Nautilus subscribes the ATR's bars once if the strategy reads them too
         // (`DataActorCore::subscribe_bars`).
-        let atr_bars = match &serving {
-            Serving::Deciding(deciding) => deciding.target.atr_bar_type(),
-            Serving::Dataset { targets, .. } => targets.atr_bar_type(),
-        };
         let bar_types: Vec<BarType> = requirements
             .bar_types
             .iter()
             .copied()
-            .chain(atr_bars)
+            .chain(target.atr_bar_type())
             .collect();
+        let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
+        let options = requirements.options.clone();
         let subscriptions = Subscriptions::new(
             bar_types.clone(),
             ticks.clone(),
             requirements.custom.clone(),
         );
-        let subscriptions = match mode {
-            Mode::Live { .. } => subscriptions.live(),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => subscriptions,
+        let (warmup, limits, roller, rotator, subscriptions) = match mode {
+            Mode::Live { limits, .. } => (
+                Warmup::live(requirements),
+                limits.clone(),
+                Roller::live(instrument_ids),
+                Rotator::live(options),
+                subscriptions.live(),
+            ),
+            Mode::Backtest { deciding_from, .. } | Mode::Dataset { deciding_from, .. } => (
+                Warmup::backtest(*deciding_from),
+                StreamLimits::default(),
+                Roller::replayed(instrument_ids),
+                Rotator::replayed(options),
+                subscriptions,
+            ),
+        };
+        let roller = roller.custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
+        // Live, the features and the target's ATR warm on the warmup's history, else on the replay
+        let warmup = target.warmed(features.warmed(warmup));
+        let delay = warmup::bar_build_delay(&requirements.bar_types);
+        let serving = match mode {
+            Mode::Backtest { models, .. } | Mode::Live { models, .. } => {
+                let models = blueprint.model_store(models)?;
+                Serving::Deciding(Box::new(RefCell::new(DecidingModels::new(&models)?)))
+            }
+            Mode::Dataset { rows, .. } => Serving::Dataset {
+                targets: Targets::with_setter(target_config.clone(), Rc::clone(&target)),
+                rows: rows.clone(),
+            },
         };
         Ok(Rc::new(Self {
             strategy_id: blueprint.strategy_id(),
@@ -391,6 +359,7 @@ impl ModelHandle {
             rule,
             delay,
             traded,
+            target,
             serving,
             subscriptions,
             warmup: Rc::new(warmup),
@@ -531,24 +500,29 @@ impl ModelHandle {
 
     /// The data kinds and contracts the strategy streams at `time`: its option series' sets' and
     /// the futures they sit on (`Rotator::reads`), its tick series, and the ticks its internal
-    /// bars are built from (`bar_source`), on the contracts standing for them.
+    /// non-composite bars are built from (`CatalogSeries::of_bar`), on the contracts standing for
+    /// them (`TickSeries::at`).
     fn streamed<S>(&self, strategy: &S, time: Timestamp) -> Vec<(NautilusDataType, InstrumentId)>
     where
         S: DataActor + DataActorNative,
     {
         let bars = self.bar_types.iter().filter_map(|&bar_type| {
-            bar_source(bar_type).map(|data| (data, bar_type.instrument_id()))
+            if bar_type.is_composite() {
+                return None;
+            }
+
+            match CatalogSeries::of_bar(bar_type) {
+                CatalogSeries::Ticks(tick) => Some(tick),
+                CatalogSeries::Bars(_) => None,
+            }
         });
         self.rotator
             .reads(strategy, time)
             .into_iter()
-            .chain(
-                self.ticks
-                    .iter()
-                    .map(|tick| (tick.data.clone(), tick.instrument_id))
-                    .chain(bars)
-                    .map(|(data, instrument_id)| (data, rolls::front(instrument_id, time))),
-            )
+            .chain(self.ticks.iter().cloned().chain(bars).map(|tick| {
+                let tick = tick.at(time);
+                (tick.data, tick.instrument_id)
+            }))
             .collect()
     }
 
@@ -616,7 +590,7 @@ impl ModelHandle {
             return Ok(None);
         }
 
-        if !self.target_initialized() {
+        if !self.target.initialized() {
             log::debug!("No decision: the target's ATR is not initialized");
             return Ok(None);
         }
@@ -626,9 +600,13 @@ impl ModelHandle {
         };
 
         match &self.serving {
-            Serving::Deciding(deciding) => {
-                let decision =
-                    deciding.decide(strategy, Timestamp::from(row.ts_event), &row.features)?;
+            Serving::Deciding(models) => {
+                let decision = self.decide_with_models(
+                    models,
+                    strategy,
+                    Timestamp::from(row.ts_event),
+                    &row.features,
+                )?;
                 Ok(decision.filter(|_| {
                     let cache = strategy.cache();
                     let instrument = Some(&self.traded);
@@ -648,13 +626,54 @@ impl ModelHandle {
         }
     }
 
-    /// Returns whether the target's ATR, if any, is initialized. `decide::decide` checks the
-    /// features.
-    fn target_initialized(&self) -> bool {
-        match &self.serving {
-            Serving::Deciding(deciding) => deciding.target.initialized(),
-            Serving::Dataset { targets, .. } => targets.initialized(),
+    /// Decides at `now` on the decision's `features` using `models`.
+    ///
+    /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
+    /// With no target there is no decision. It is logged as a warning when the dataset balance,
+    /// which the payoff features are priced at, has no rate or its reference stake buys none on a
+    /// side, so an account of another balance reads why. Otherwise it decides on the features and
+    /// the sides' payoff features (`DecidingModels::decide`).
+    fn decide_with_models<S>(
+        &self,
+        models: &RefCell<DecidingModels>,
+        strategy: &S,
+        now: Timestamp,
+        features: &[f64],
+    ) -> anyhow::Result<Option<Decision>>
+    where
+        S: DataActor + DataActorNative,
+    {
+        let mut models = models.borrow_mut();
+        if let Err(e) = models.list() {
+            log::error!("listing the models at {now}: {e:#}; the previous lists kept");
         }
+        let targets = match self.target.at(strategy)? {
+            Ok(targets) => targets,
+            Err(none @ (NoTarget::NoRate { .. } | NoTarget::NoSize { .. })) => {
+                log::warn!(
+                    "No decision at {now}: {none}; the payoff features are priced at the \
+                     reference stake of the dataset balance, whatever the account holds"
+                );
+                return Ok(None);
+            }
+            Err(_) => return Ok(None),
+        };
+        let payoffs = targets.as_ref().map(|target| target.payoff.as_slice());
+        let Some(taken) = models.decide(now, features, payoffs)? else {
+            return Ok(None);
+        };
+        Ok(Some(Decision {
+            instrument_id: self.traded,
+            side: taken.side.order_side(),
+            expected_r: taken.expected_r,
+            level: taken.expected.level,
+            side_call: taken.expected.side_call,
+            meta_expected_r: taken.meta_expected_r,
+            trade: targets
+                .of(taken.side)
+                .trade(self.traded, taken.side)
+                .expecting(taken.meta_expected_r.unwrap_or(taken.expected_r)),
+        }))
     }
 
     /// Hands `event` to the roller and the rotator.
@@ -750,22 +769,6 @@ impl ModelHandle {
             targets.on_stop();
         }
     }
-}
-
-/// The ticks Nautilus' data engine subscribes on the live data to build `bar_type`, if any: an
-/// internal bar's trades if priced LAST, else its quotes. It subscribes none for an external bar,
-/// which the client streams, nor for a composite, which it builds from its source bars
-/// (`DataEngine::bar_aggregator_source_command`, Nautilus' `data/src/engine/bar.rs` at the
-/// pinned rev).
-fn bar_source(bar_type: BarType) -> Option<NautilusDataType> {
-    if !bar_type.is_internally_aggregated() || bar_type.is_composite() {
-        return None;
-    }
-    Some(if bar_type.spec().price_type == PriceType::Last {
-        NautilusDataType::TradeTick
-    } else {
-        NautilusDataType::QuoteTick
-    })
 }
 
 /// Writes the data hooks of a model strategy.
@@ -870,57 +873,6 @@ macro_rules! model_data_hooks {
             self.$model.warmup().on_bar(bar)
         }
     };
-}
-
-impl Deciding {
-    /// Decides at `now` on the decision's `features`.
-    ///
-    /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
-    /// With no target there is no decision. It is logged as a warning when the dataset balance,
-    /// which the payoff features are priced at, has no rate or its reference stake buys none on a
-    /// side, so an account of another balance reads why. Otherwise it decides on the features and
-    /// the sides' payoff features (`DecidingModels::decide`).
-    fn decide<S>(
-        &self,
-        strategy: &S,
-        now: Timestamp,
-        features: &[f64],
-    ) -> anyhow::Result<Option<Decision>>
-    where
-        S: DataActor + DataActorNative,
-    {
-        let mut models = self.models.borrow_mut();
-        if let Err(e) = models.list() {
-            log::error!("listing the models at {now}: {e:#}; the previous lists kept");
-        }
-        let targets = match self.target.at(strategy)? {
-            Ok(targets) => targets,
-            Err(none @ (NoTarget::NoRate { .. } | NoTarget::NoSize { .. })) => {
-                log::warn!(
-                    "No decision at {now}: {none}; the payoff features are priced at the \
-                     reference stake of the dataset balance, whatever the account holds"
-                );
-                return Ok(None);
-            }
-            Err(_) => return Ok(None),
-        };
-        let payoffs = targets.as_ref().map(|target| target.payoff.as_slice());
-        let Some(taken) = models.decide(now, features, payoffs)? else {
-            return Ok(None);
-        };
-        Ok(Some(Decision {
-            instrument_id: self.instrument_id,
-            side: taken.side.order_side(),
-            expected_r: taken.expected_r,
-            level: taken.expected.level,
-            side_call: taken.expected.side_call,
-            meta_expected_r: taken.meta_expected_r,
-            trade: targets
-                .of(taken.side)
-                .trade(self.instrument_id, taken.side)
-                .expecting(taken.meta_expected_r.unwrap_or(taken.expected_r)),
-        }))
-    }
 }
 
 #[cfg(test)]

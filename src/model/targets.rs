@@ -306,7 +306,7 @@ pub struct TargetRow {
 /// methods of the same names.
 pub struct Targets {
     config: TargetConfig,
-    setter: TargetSetter,
+    setter: Rc<TargetSetter>,
     state: RefCell<State>,
 }
 
@@ -1408,28 +1408,24 @@ impl Targets {
         requirements: &DataRequirements,
         venue: &DatasetVenue,
     ) -> anyhow::Result<Rc<Self>> {
-        Self::sharing(config, rule, requirements, venue, None)
+        let setter = Rc::new(TargetSetter::new(&config, rule, requirements, venue)?);
+        Ok(Self::with_setter(config, setter))
     }
 
-    /// Like `new`, but with the setter on the ATR of `width`, if given (`TargetSetter::sharing`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - `new` would.
-    /// - The setter refuses `width` (`TargetSetter::sharing`).
-    pub fn sharing(
-        config: TargetConfig,
-        rule: DecisionRule,
-        requirements: &DataRequirements,
-        venue: &DatasetVenue,
-        width: Option<&BracketWidth>,
-    ) -> anyhow::Result<Rc<Self>> {
-        Ok(Rc::new(Self {
-            setter: TargetSetter::sharing(&config, rule, requirements, venue, width)?,
+    /// Returns the targets of `config` sharing `setter` (for example with `ModelHandle`).
+    #[must_use]
+    pub fn with_setter(config: TargetConfig, setter: Rc<TargetSetter>) -> Rc<Self> {
+        Rc::new(Self {
             config,
+            setter,
             state: RefCell::new(State::default()),
-        }))
+        })
+    }
+
+    /// Returns the `TargetSetter` pricing and sizing these targets.
+    #[must_use]
+    pub fn setter(&self) -> &TargetSetter {
+        &self.setter
     }
 
     /// Starts the targets on `actor`, from its `on_start`.
@@ -1461,26 +1457,6 @@ impl Targets {
                 .context("the dataset balance, which the targets are sized at")?;
         }
         Ok(())
-    }
-
-    /// Returns `warmup` extended to build the targets' ATR bars (`TargetSetter::warmed`).
-    #[must_use]
-    pub fn warmed(&self, warmup: Warmup) -> Warmup {
-        self.setter.warmed(warmup)
-    }
-
-    /// Returns whether the targets can be set as far as their ATR goes
-    /// (`TargetSetter::initialized`).
-    #[must_use]
-    pub fn initialized(&self) -> bool {
-        self.setter.initialized()
-    }
-
-    /// Returns the bar type of the targets' average true range, if any
-    /// (`TargetSetter::atr_bar_type`).
-    #[must_use]
-    pub fn atr_bar_type(&self) -> Option<BarType> {
-        self.setter.atr_bar_type()
     }
 
     /// Opens the target for the decision in `row`, with its orders and time alert.
@@ -3075,7 +3051,7 @@ mod tests {
     }
 
     fn feeding(setter: &TargetSetter) -> Warmup {
-        setter.warmed(Warmup::replayed(&quotes()))
+        setter.warmed(Warmup::replayed())
     }
 
     fn warmed(setter: TargetSetter, bar: &Bar) -> TargetSetter {
@@ -3472,7 +3448,8 @@ mod tests {
         let targets = targets(on_aud(no_exits()));
         targets.start(&probe).unwrap();
         targets
-            .warmed(Warmup::replayed(&quotes()))
+            .setter()
+            .warmed(Warmup::replayed())
             .on_bar(&quarter(AUD, ["0.70000", "0.70050", "0.69950", "0.70000"]))
             .unwrap();
 

@@ -75,13 +75,13 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::data::{Bar, BarType};
 
 use super::{
-    Requested,
+    Feeds, Requested,
     hold::Hold,
     tick::{Series, Tick},
 };
 use crate::{
     rolls::{Transition, TransitionTable},
-    strategy::requirements::{CatalogSeries, DataRequirements, SeriesSlice, TickSeries},
+    strategy::requirements::{CatalogSeries, DataRequirements, SeriesSlice},
 };
 
 /// The most bytes the merge holds across its series (`Tick::size`): 2 GiB.
@@ -210,8 +210,14 @@ impl Merge {
         &self,
         ticks: impl IntoIterator<Item = Tick>,
         hold: &Hold,
+        feeds: &Feeds,
     ) -> anyhow::Result<()> {
-        ended(self.queues.history(ticks, |tick| hold.history(tick))?, hold)
+        ended(
+            self.queues
+                .history(ticks, |tick| hold.history(tick, feeds))?,
+            hold,
+            feeds,
+        )
     }
 
     /// Takes the bars that the request of `response` built since its last response, oldest first.
@@ -231,6 +237,7 @@ impl Merge {
         response: &DataResponseEnvelope,
         end: UnixNanos,
         hold: &Hold,
+        feeds: &Feeds,
     ) -> anyhow::Result<()>
     where
         A: DataActor + DataActorNative,
@@ -243,17 +250,18 @@ impl Merge {
                 .into_iter()
                 .partition(|bar| bar.ts_init > end);
             for bar in live {
-                hold.built_live(Tick::Bar(bar))?;
+                hold.built_live(Tick::Bar(bar), feeds)?;
             }
             let through = response.response().and_then(latest_initialized);
             let cut = self
                 .queues
-                .built(request, bars, through, |tick| hold.history(tick))?;
-            ended(cut, hold)?;
+                .built(request, bars, through, |tick| hold.history(tick, feeds))?;
+            ended(cut, hold, feeds)?;
         }
 
         if response.completed() {
-            self.queues.complete(request, |tick| hold.history(tick))?;
+            self.queues
+                .complete(request, |tick| hold.history(tick, feeds))?;
             self.building.borrow_mut().remove(request);
         }
         Ok(())
@@ -265,9 +273,9 @@ impl Merge {
     ///
     /// Returns an error if an indicator fails to read a tick. The merge still passes history on,
     /// but the ticks after the failing one are lost.
-    pub(super) fn end(&self, hold: &Hold) -> anyhow::Result<bool> {
+    pub(super) fn end(&self, hold: &Hold, feeds: &Feeds) -> anyhow::Result<bool> {
         let cut = self.queues.is_cut();
-        self.queues.end(|tick| hold.history(tick))?;
+        self.queues.end(|tick| hold.history(tick, feeds))?;
         Ok(cut)
     }
 
@@ -320,32 +328,29 @@ impl Merge {
 /// Returns an error if:
 /// - An indicator reading a live tick fails.
 /// - The merge was cut. The error says why.
-fn ended(cut: Option<Cut>, hold: &Hold) -> anyhow::Result<()> {
+fn ended(cut: Option<Cut>, hold: &Hold, feeds: &Feeds) -> anyhow::Result<()> {
     let Some(cut) = cut else {
         return Ok(());
     };
-    hold.release()?;
+    hold.release(feeds)?;
     anyhow::bail!("the warmup is incomplete: {cut}")
 }
 
 // Bars use their standard type, and a root's ticks and custom series expand across each contract
-// slice over `[start, now]` (`TransitionTable::slices`, `CustomSeries::slices`).
+// slice over `[start, now]` (`TickSeries::slices`, `CustomSeries::slices`).
 fn fed_series(fed: &DataRequirements, start: Timestamp, now: Timestamp) -> Vec<Series> {
     let bars = fed
         .bar_types
         .iter()
         .map(|bar_type| Series::Bars(bar_type.standard()));
-    let ticks = fed.ticks.iter().flat_map(|tick| {
-        TransitionTable::of(tick.instrument_id, start, now)
-            .slices()
-            .into_iter()
-            .map(move |slice| {
-                Series::of(&TickSeries {
-                    data: tick.data.clone(),
-                    instrument_id: slice.instrument_id,
-                })
-            })
-    });
+    let ticks = fed
+        .ticks
+        .iter()
+        .flat_map(|tick| tick.slices(start, now))
+        .filter_map(|slice| match slice.series {
+            CatalogSeries::Ticks(tick) => Some(Series::of(&tick)),
+            CatalogSeries::Bars(_) => None,
+        });
     let custom = fed
         .custom
         .iter()

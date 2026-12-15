@@ -253,6 +253,15 @@ impl Display for CustomSeries {
     }
 }
 
+/// A catalog series slice with the bar types Nautilus builds from it.
+///
+/// External bar types are their own catalog series and are not listed in `built`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSlice {
+    pub slice: SeriesSlice,
+    pub built: Vec<BarType>,
+}
+
 impl DataRequirements {
     /// Returns the instruments read: those of the bar types, then those of the ticks.
     #[must_use]
@@ -317,17 +326,46 @@ impl DataRequirements {
     /// contracts, as the config's load requires (see `DataConfig`).
     #[must_use]
     pub fn slices(&self, start: Timestamp, end: Timestamp) -> Vec<SeriesSlice> {
-        let slices = self.catalog_series().into_iter().flat_map(|source| {
-            TransitionTable::of(source.instrument_id(), start, end)
-                .slices()
-                .into_iter()
-                .map(move |slice| SeriesSlice {
-                    series: source.on(slice.instrument_id),
-                    from: slice.from,
-                    to: slice.to,
-                })
-        });
+        self.source_slices(start, end)
+            .into_iter()
+            .map(|source| source.slice)
+            .collect()
+    }
+
+    /// Returns the merged catalog series slices over `[start, end]`, each paired with the
+    /// non-external bar types built from that series in declaration order.
+    #[must_use]
+    pub fn source_slices(&self, start: Timestamp, end: Timestamp) -> Vec<SourceSlice> {
+        let mut built_by_source: Vec<(CatalogSeries, Vec<BarType>)> = Vec::new();
+        for &bar_type in &self.bar_types {
+            let source = CatalogSeries::of_bar(bar_type);
+            if source == CatalogSeries::Bars(bar_type) {
+                continue;
+            }
+
+            match built_by_source.iter_mut().find(|(of, _)| *of == source) {
+                Some((_, built)) => {
+                    if !built.contains(&bar_type) {
+                        built.push(bar_type);
+                    }
+                }
+                None => built_by_source.push((source, vec![bar_type])),
+            }
+        }
+        let slices = self
+            .catalog_series()
+            .into_iter()
+            .flat_map(|source| source.slices(start, end));
         SeriesSlice::merged(slices)
+            .into_iter()
+            .map(|slice| {
+                let built = built_by_source
+                    .iter()
+                    .find(|(of, _)| *of == slice.series)
+                    .map_or_else(Vec::new, |(_, built)| built.clone());
+                SourceSlice { slice, built }
+            })
+            .collect()
     }
 
     /// Returns the contracts standing for the instruments read over `[start, end]`.
@@ -500,6 +538,38 @@ impl TickSeries {
     pub fn catalog_key(&self) -> (NautilusDataType, String) {
         (self.data.clone(), self.instrument_id.to_string())
     }
+
+    /// Returns the tick series read at `time`.
+    ///
+    /// On a root, this is the series of the contract in front (`rolls::front`). Otherwise it is the
+    /// series itself.
+    #[must_use]
+    pub fn at(&self, time: Timestamp) -> Self {
+        Self {
+            data: self.data.clone(),
+            instrument_id: front(self.instrument_id, time),
+        }
+    }
+
+    /// Returns the slices over `[start, end]`.
+    ///
+    /// On a root, these are each contract's tick series over the slice it stands for, in time
+    /// order. Otherwise the only slice is the series itself.
+    #[must_use]
+    pub fn slices(&self, start: Timestamp, end: Timestamp) -> Vec<SeriesSlice> {
+        TransitionTable::of(self.instrument_id, start, end)
+            .slices()
+            .into_iter()
+            .map(|slice| SeriesSlice {
+                series: CatalogSeries::Ticks(Self {
+                    data: self.data.clone(),
+                    instrument_id: slice.instrument_id,
+                }),
+                from: slice.from,
+                to: slice.to,
+            })
+            .collect()
+    }
 }
 
 /// Returns the catalog keys of the series `bar_types` are built from, as Nautilus' data engine
@@ -537,6 +607,48 @@ impl Display for CatalogSeries {
 }
 
 impl CatalogSeries {
+    /// Returns the catalog series that `bar_type` is built from, as Nautilus' data engine builds
+    /// it.
+    #[must_use]
+    pub fn of_bar(bar_type: BarType) -> Self {
+        let source = if bar_type.is_composite() {
+            bar_type.composite()
+        } else {
+            bar_type
+        };
+        let instrument_id = source.instrument_id();
+        if source.is_externally_aggregated() {
+            Self::Bars(source)
+        } else if source.spec().price_type == PriceType::Last {
+            Self::Ticks(TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id,
+            })
+        } else {
+            Self::Ticks(TickSeries {
+                data: NautilusDataType::QuoteTick,
+                instrument_id,
+            })
+        }
+    }
+
+    /// Returns the slices over `[start, end]`.
+    ///
+    /// On a root, these are each contract's series over the slice it stands for, in time order.
+    /// Otherwise the only slice is the series itself.
+    #[must_use]
+    pub fn slices(&self, start: Timestamp, end: Timestamp) -> Vec<SeriesSlice> {
+        TransitionTable::of(self.instrument_id(), start, end)
+            .slices()
+            .into_iter()
+            .map(|slice| SeriesSlice {
+                series: self.on(slice.instrument_id),
+                from: slice.from,
+                to: slice.to,
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn instrument_id(&self) -> InstrumentId {
         match self {
@@ -569,28 +681,8 @@ impl CatalogSeries {
     }
 }
 
-pub(super) fn bar_sources(bar_types: &[BarType]) -> impl Iterator<Item = CatalogSeries> {
-    bar_types.iter().map(|bar_type| {
-        let source = if bar_type.is_composite() {
-            bar_type.composite()
-        } else {
-            *bar_type
-        };
-        let instrument_id = source.instrument_id();
-        if source.is_externally_aggregated() {
-            CatalogSeries::Bars(source)
-        } else if source.spec().price_type == PriceType::Last {
-            CatalogSeries::Ticks(TickSeries {
-                data: NautilusDataType::TradeTick,
-                instrument_id,
-            })
-        } else {
-            CatalogSeries::Ticks(TickSeries {
-                data: NautilusDataType::QuoteTick,
-                instrument_id,
-            })
-        }
-    })
+fn bar_sources(bar_types: &[BarType]) -> impl Iterator<Item = CatalogSeries> {
+    bar_types.iter().copied().map(CatalogSeries::of_bar)
 }
 
 fn sorted_sources(sources: impl Iterator<Item = CatalogSeries>) -> Vec<CatalogSeries> {
@@ -1088,5 +1180,129 @@ mod tests {
                 (NautilusDataType::QuoteTick, "SXR8.IBIS".to_string()),
             ]
         );
+    }
+
+    #[rstest]
+    fn a_tick_series_on_a_root_resolves_to_its_front_contract_and_contract_slices() {
+        let series = tick(NautilusDataType::TradeTick, "GC.XCEC");
+        let roll = "2026-07-29T00:00Z";
+        let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
+
+        assert_eq!(
+            series.at(before(roll)),
+            tick(NautilusDataType::TradeTick, "GCQ26.XCEC")
+        );
+        assert_eq!(
+            series.at(at(roll)),
+            tick(NautilusDataType::TradeTick, "GCZ26.XCEC")
+        );
+        assert_eq!(
+            series.slices(start, end),
+            [
+                series_slice(
+                    NautilusDataType::TradeTick,
+                    "GCQ26.XCEC",
+                    start,
+                    before(roll)
+                ),
+                series_slice(NautilusDataType::TradeTick, "GCZ26.XCEC", at(roll), end),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn source_slices_pair_each_merged_series_with_the_non_external_bars_built_from_it() {
+        let hour_last = BarType::from("ESM24.CME-1-HOUR-LAST-INTERNAL");
+        let minute_last = BarType::from("ESM24.CME-1-MINUTE-LAST-INTERNAL");
+        let composite = BarType::from("ESM24.CME-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+        let external_minutes = BarType::from("ESM24.CME-1-MINUTE-LAST-EXTERNAL");
+        let external_bid = BarType::from("EUR/USD.IDEALPRO-1-MINUTE-BID-EXTERNAL");
+        let requirements = DataRequirements {
+            bar_types: vec![
+                hour_last,
+                composite,
+                external_bid,
+                external_minutes,
+                minute_last,
+                hour_last,
+            ],
+            ticks: vec![
+                tick(NautilusDataType::TradeTick, "ESM24.CME"),
+                tick(NautilusDataType::OrderBookDepth, "GC.XCEC"),
+            ],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+        let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
+        let roll = "2026-07-29T00:00Z";
+
+        assert_eq!(
+            requirements.source_slices(start, end),
+            [
+                SourceSlice {
+                    slice: series_slice(NautilusDataType::TradeTick, "ESM24.CME", start, end),
+                    built: vec![hour_last, minute_last],
+                },
+                SourceSlice {
+                    slice: SeriesSlice {
+                        series: CatalogSeries::Bars(external_minutes),
+                        from: start,
+                        to: end,
+                    },
+                    built: vec![composite],
+                },
+                SourceSlice {
+                    slice: SeriesSlice {
+                        series: CatalogSeries::Bars(external_bid),
+                        from: start,
+                        to: end,
+                    },
+                    built: vec![],
+                },
+                SourceSlice {
+                    slice: series_slice(
+                        NautilusDataType::OrderBookDepth,
+                        "GCQ26.XCEC",
+                        start,
+                        before(roll)
+                    ),
+                    built: vec![],
+                },
+                SourceSlice {
+                    slice: series_slice(
+                        NautilusDataType::OrderBookDepth,
+                        "GCZ26.XCEC",
+                        at(roll),
+                        end
+                    ),
+                    built: vec![],
+                },
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::internal_quotes(
+        "SXR8.IBIS-1-HOUR-MID-INTERNAL",
+        CatalogSeries::Ticks(tick(NautilusDataType::QuoteTick, "SXR8.IBIS"))
+    )]
+    #[case::internal_trades(
+        "ESM24.CME-1-HOUR-LAST-INTERNAL",
+        CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "ESM24.CME"))
+    )]
+    #[case::composite_external(
+        "ESM24.CME-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
+        CatalogSeries::Bars(BarType::from("ESM24.CME-1-MINUTE-LAST-EXTERNAL"))
+    )]
+    #[case::external_bars(
+        "ESM24.CME-1-MINUTE-LAST-EXTERNAL",
+        CatalogSeries::Bars(BarType::from("ESM24.CME-1-MINUTE-LAST-EXTERNAL"))
+    )]
+    fn catalog_series_of_bar_matches_its_data_source(
+        #[case] bar_type: &str,
+        #[case] expected: CatalogSeries,
+    ) {
+        assert_eq!(CatalogSeries::of_bar(BarType::from(bar_type)), expected);
     }
 }

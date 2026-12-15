@@ -50,23 +50,17 @@
 //! Nautilus also trims a response to the warmup's end by `ts_init`. A series with no history drops
 //! nothing. A new warmup forgets the seams of the one before.
 
-use std::{cell::RefCell, collections::HashMap, fmt::Debug, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, fmt::Debug};
 
-use nautilus_common::actor::indicators::SharedActorIndicator;
 use nautilus_core::UnixNanos;
 
 use super::{
-    BookIndicator, CustomIndicator, RollIndicator,
+    Feeds,
     tick::{Series, Tick},
 };
 
 #[derive(Default)]
 pub(super) struct Hold {
-    indicators: Vec<SharedActorIndicator>,
-    bars: Vec<SharedActorIndicator>,
-    books: Vec<Rc<dyn BookIndicator>>,
-    custom: Vec<Rc<dyn CustomIndicator>>,
-    rolls: Vec<Rc<dyn RollIndicator>>,
     /// Live ticks held while a group is pending. `None` means they go straight through.
     held: RefCell<Option<Vec<Tick>>>,
     /// The latest `ts_event` the history handed over, per series.
@@ -74,39 +68,19 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    pub(super) fn feeding(&mut self, indicator: SharedActorIndicator) {
-        self.indicators.push(indicator);
-    }
-
-    pub(super) fn feeding_bars(&mut self, indicator: SharedActorIndicator) {
-        self.bars.push(indicator);
-    }
-
-    pub(super) fn feeding_books(&mut self, books: Rc<dyn BookIndicator>) {
-        self.books.push(books);
-    }
-
-    pub(super) fn feeding_custom(&mut self, custom: Rc<dyn CustomIndicator>) {
-        self.custom.push(custom);
-    }
-
-    pub(super) fn feeding_rolls(&mut self, rolls: Rc<dyn RollIndicator>) {
-        self.rolls.push(rolls);
-    }
-
     pub(super) fn hold(&self) {
         *self.held.borrow_mut() = Some(Vec::new());
         self.seams.borrow_mut().clear();
     }
 
-    /// Hands the response `tick` to the indicators.
+    /// Hands the response `tick` to `feeds`.
     ///
     /// Moves the series' seam to `tick` if `tick` is the latest in its series.
     ///
     /// # Errors
     ///
     /// Returns an error if an indicator fails.
-    pub(super) fn history(&self, tick: &Tick) -> anyhow::Result<()> {
+    pub(super) fn history(&self, tick: &Tick, feeds: &Feeds) -> anyhow::Result<()> {
         if !matches!(tick, Tick::Roll(_)) {
             self.seams
                 .borrow_mut()
@@ -114,22 +88,22 @@ impl Hold {
                 .and_modify(|seam| *seam = (*seam).max(tick.ts_event()))
                 .or_insert(tick.ts_event());
         }
-        self.hand(tick)
+        feeds.hand(tick)
     }
 
     /// Holds the live `tick` while a group is pending.
     ///
-    /// Otherwise hands it on, unless the history holds it.
+    /// Otherwise hands it on to `feeds`, unless the history holds it.
     ///
     /// # Errors
     ///
     /// Returns an error if an indicator fails.
-    pub(super) fn live(&self, tick: Tick) -> anyhow::Result<()> {
+    pub(super) fn live(&self, tick: Tick, feeds: &Feeds) -> anyhow::Result<()> {
         if let Some(held) = self.held.borrow_mut().as_mut() {
             held.push(tick);
             return Ok(());
         }
-        self.pass(&tick)
+        self.pass(&tick, feeds)
     }
 
     /// Handles `tick` like `live`, for a bar Nautilus built into the cache alone at a request's
@@ -141,7 +115,7 @@ impl Hold {
     /// # Errors
     ///
     /// Returns an error if an indicator fails.
-    pub(super) fn built_live(&self, tick: Tick) -> anyhow::Result<()> {
+    pub(super) fn built_live(&self, tick: Tick, feeds: &Feeds) -> anyhow::Result<()> {
         if let Some(held) = self.held.borrow_mut().as_mut() {
             let at = held
                 .iter()
@@ -150,10 +124,10 @@ impl Hold {
             held.insert(at, tick);
             return Ok(());
         }
-        self.pass(&tick)
+        self.pass(&tick, feeds)
     }
 
-    /// Hands the held ticks over in the order they came, except those the history holds.
+    /// Hands the held ticks over to `feeds` in the order they came, except those the history holds.
     ///
     /// Live ticks then go straight through.
     ///
@@ -161,7 +135,7 @@ impl Hold {
     ///
     /// Returns an error if an indicator fails. The hand-over then ends, and the ticks after the
     /// failure are lost.
-    pub(super) fn release(&self) -> anyhow::Result<()> {
+    pub(super) fn release(&self, feeds: &Feeds) -> anyhow::Result<()> {
         let Some(held) = self.held.take() else {
             return Ok(());
         };
@@ -172,7 +146,7 @@ impl Hold {
             if self.holds(&tick) {
                 dropped += 1;
             } else {
-                self.hand(&tick)?;
+                feeds.hand(&tick)?;
             }
         }
 
@@ -185,11 +159,11 @@ impl Hold {
         Ok(())
     }
 
-    fn pass(&self, tick: &Tick) -> anyhow::Result<()> {
+    fn pass(&self, tick: &Tick, feeds: &Feeds) -> anyhow::Result<()> {
         if self.holds(tick) {
             return Ok(());
         }
-        self.hand(tick)
+        feeds.hand(tick)
     }
 
     fn holds(&self, tick: &Tick) -> bool {
@@ -201,57 +175,11 @@ impl Hold {
             .get(&tick.series())
             .is_some_and(|seam| tick.ts_event() <= *seam)
     }
-
-    fn hand(&self, tick: &Tick) -> anyhow::Result<()> {
-        match tick {
-            Tick::Quote(quote) => {
-                for indicator in &self.indicators {
-                    indicator.handle_quote(quote)?;
-                }
-            }
-            Tick::Trade(trade) => {
-                for indicator in &self.indicators {
-                    indicator.handle_trade(trade)?;
-                }
-            }
-            Tick::Depth(depth) => {
-                for books in &self.books {
-                    books.handle_depth(depth);
-                }
-            }
-            Tick::Deltas(deltas) => {
-                for books in &self.books {
-                    books.handle_deltas(deltas);
-                }
-            }
-            Tick::Custom(data) => {
-                for custom in &self.custom {
-                    custom.handle_custom(data);
-                }
-            }
-            Tick::Bar(bar) => {
-                for indicator in &self.bars {
-                    indicator.handle_bar(bar)?;
-                }
-            }
-            Tick::Roll(roll) => {
-                for rolls in &self.rolls {
-                    rolls.handle_roll(roll);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Debug for Hold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(Hold))
-            .field("indicators", &self.indicators.len())
-            .field("bars", &self.bars.len())
-            .field("books", &self.books.len())
-            .field("custom", &self.custom.len())
-            .field("rolls", &self.rolls.len())
             .field("held", &self.held.borrow().as_ref().map(Vec::len))
             .field("seams", &self.seams.borrow())
             .finish()

@@ -1503,7 +1503,7 @@ fn replayed(dir: &Path, requirements: &DataRequirements, start: u64, end: u64) -
             bar_types: requirements.bar_types.clone(),
             ..Handling::default()
         });
-        let warmup = handing(&requirements, Warmup::replayed(&requirements), &handling);
+        let warmup = handing(&requirements, Warmup::replayed(), &handling);
         let strategy = Replaying {
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(StrategyId::from("REPLAY-001")),
